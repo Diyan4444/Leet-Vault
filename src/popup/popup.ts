@@ -28,7 +28,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   const changeRepoBtn = document.getElementById('change-repo-btn') as HTMLButtonElement;
   const disconnectPopupBtn = document.getElementById('disconnect-popup-btn') as HTMLButtonElement;
   const connectBtn = document.getElementById('connect-btn') as HTMLButtonElement;
-  const authErrorHint = document.getElementById('auth-error-hint') as HTMLElement;
 
   const openOptions = () => {
     if (chrome.runtime.openOptionsPage) {
@@ -41,29 +40,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   openSettingsIcon?.addEventListener('click', openOptions);
   changeRepoBtn?.addEventListener('click', openOptions);
 
-  // Connect GitHub via OAuth
+  // Connect GitHub: sign-in runs on the options page, which stays open while the
+  // user approves the device code on github.com (a popup would close).
   connectBtn?.addEventListener('click', () => {
-    connectBtn.disabled = true;
-    connectBtn.textContent = 'Connecting with GitHub...';
-    if (authErrorHint) authErrorHint.style.display = 'none';
-
-    chrome.runtime.sendMessage({ type: MESSAGES.START_OAUTH_FLOW }, (res) => {
-      connectBtn.disabled = false;
-      connectBtn.textContent = 'Connect GitHub';
-
-      if (!res || !res.success) {
-        if (authErrorHint) {
-          authErrorHint.textContent = res?.error || 'OAuth authorization was cancelled or failed.';
-          authErrorHint.style.display = 'block';
-        }
-        return;
-      }
-
-      // Authorization succeeded! Reload authoritative status
-      renderStatus();
-      // If repo not yet configured, guide user to options page
-      openOptions();
-    });
+    chrome.tabs.create({ url: chrome.runtime.getURL('src/options/options.html#connect') });
+    window.close();
   });
 
   // Disconnect GitHub

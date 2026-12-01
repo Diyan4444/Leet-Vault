@@ -6,7 +6,6 @@ import {
 import { resolveLanguage } from '../leetcode/language-map';
 import { FilenameManager } from '../sync/filename-manager';
 import { escapeHtml } from '../utils/sanitize';
-import { PerformanceProfiler } from '../utils/profiler';
 
 export interface ModalCallbacks {
   onSave: (customName: string, overwriteSha?: string, forceAnyway?: boolean) => Promise<SyncResult>;
@@ -20,7 +19,7 @@ export class SolutionModal {
   private callbacks: ModalCallbacks;
   private pendingOverwriteSha?: string;
   private isSaving = false;
-  private autoCloseTimer: any = null;
+  private host: HTMLElement | null = null;
 
   constructor(
     submission: LeetCodeSubmission,
@@ -215,20 +214,9 @@ export class SolutionModal {
     `;
 
     overlay.appendChild(card);
-    document.body.appendChild(overlay);
-    this.container = overlay;
+    this.mount(overlay);
 
     this.attachEventListeners(defaultNumber, langConfig.extension);
-  }
-
-  /**
-   * Renders direct success notification for automated background syncs
-   */
-  renderDirectSuccess(result: SyncResult): void {
-    this.close();
-    if (result.success) {
-      SolutionModal.showToastNotification(result.filePath || result.fileName);
-    }
   }
 
   /**
@@ -289,8 +277,7 @@ export class SolutionModal {
     `;
 
     overlay.appendChild(card);
-    document.body.appendChild(overlay);
-    this.container = overlay;
+    this.mount(overlay);
 
     card.querySelector('#lc-dismiss-btn')?.addEventListener('click', () => this.close());
     card.querySelector('#lc-open-settings-btn')?.addEventListener('click', () => {
@@ -335,17 +322,12 @@ export class SolutionModal {
     cancelBtn.addEventListener('click', () => this.close());
     closeBtn.addEventListener('click', () => this.close());
 
-    this.container.addEventListener('click', (e) => {
-      if (e.target === this.container) {
-        this.close();
-      }
-    });
+    // Clicking the backdrop intentionally does nothing: an accidental click must not discard the submission.
   }
 
   private async handleSave(forceAnyway = false): Promise<void> {
     if (this.isSaving || !this.container) return;
 
-    PerformanceProfiler.mark('t4_saveConfirmed');
     const input = this.container.querySelector('#lc-sol-name-input') as HTMLInputElement;
     const saveBtn = this.container.querySelector('#lc-save-btn') as HTMLButtonElement;
     const solName = input.value.trim();
@@ -360,26 +342,27 @@ export class SolutionModal {
     saveBtn.disabled = false;
     saveBtn.textContent = 'Save to GitHub';
 
+    this.presentResult(result);
+  }
+
+  /** Shows the outcome of a save attempt (also used when auto-sync hits a conflict). */
+  presentResult(result: SyncResult): void {
     if (result.success) {
-      PerformanceProfiler.mark('t15_successUiDone');
-      const profile = PerformanceProfiler.finalizeReport();
-      console.log('[LeetCode GitHub Sync] Performance Profile:', profile);
-
-      // Immediately close the pop-up modal so user never has to scroll or click cross!
       this.close();
-
-      // Show non-blocking success toast
-      SolutionModal.showToastNotification(result.filePath || result.fileName);
+      SolutionModal.showToastNotification(`Saved ${result.filePath || result.fileName}`);
     } else if (result.conflictType === 'DUPLICATE_NAME') {
-      this.showNameConflict(solName, result.fileName);
+      this.showNameConflict(result.fileName, result.existingSha);
     } else if (result.conflictType === 'DUPLICATE_CODE') {
-      this.showCodeConflict(result.fileName);
+      this.showCodeConflict(result.existingSolutionName || result.fileName);
+    } else if (result.queuedForRetry) {
+      this.close();
+      SolutionModal.showToastNotification('GitHub is unreachable; the solution was queued for retry.', 'warning');
     } else {
       this.showError(result.error || 'Failed to save solution to GitHub.');
     }
   }
 
-  private showNameConflict(userInput: string, fileName: string): void {
+  private showNameConflict(fileName: string, existingSha?: string): void {
     const conflictBox = this.container?.querySelector('#lc-conflict-container') as HTMLElement;
     const conflictMsg = this.container?.querySelector('#lc-conflict-message') as HTMLElement;
     const conflictActions = this.container?.querySelector('#lc-conflict-actions') as HTMLElement;
@@ -401,8 +384,9 @@ export class SolutionModal {
     const cancelConflictBtn = conflictActions.querySelector('#lc-cancel-conflict-btn') as HTMLButtonElement;
 
     overwriteBtn.onclick = () => {
-      const existing = FilenameManager.findConflictingFile(fileName, this.dirState.files);
-      this.pendingOverwriteSha = existing?.sha;
+      // Use the SHA the background just read from the branch, never a cached one.
+      this.pendingOverwriteSha =
+        existingSha || FilenameManager.findConflictingFile(fileName, this.dirState.files)?.sha;
       this.handleSave(false);
     };
 
@@ -456,44 +440,6 @@ export class SolutionModal {
     }
   }
 
-  private showSuccess(result: SyncResult): void {
-    const card = this.container?.querySelector('#lc-modal-card') as HTMLElement;
-    if (!card) return;
-
-    if (this.autoCloseTimer) {
-      clearTimeout(this.autoCloseTimer);
-      this.autoCloseTimer = null;
-    }
-
-    const safePath = escapeHtml(result.filePath || result.fileName);
-
-    card.innerHTML = `
-      <div style="text-align: center; padding: 20px 16px;">
-        <div style="display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #dcfce7; color: #15803d; border-radius: 50%; font-size: 22px; margin-bottom: 10px;">
-          ✓
-        </div>
-        <h3 style="font-size: 17px; font-weight: 700; color: #0f172a; margin: 0 0 6px 0;">
-          Saved to GitHub!
-        </h3>
-        <div style="font-family: monospace; font-size: 12px; color: #64748b; word-break: break-all; margin: 4px 0 10px 0;">
-          ${safePath}
-        </div>
-        <div style="font-size: 12px; color: #16a34a; font-weight: 500;">
-          Closing automatically...
-        </div>
-      </div>
-    `;
-
-    PerformanceProfiler.mark('t15_successUiDone');
-    const profile = PerformanceProfiler.finalizeReport();
-    console.log('[Leet-Vault] Performance Profile:', profile);
-
-    // Automatically close after 1 second so the user never has to scroll to the cross button
-    this.autoCloseTimer = setTimeout(() => {
-      this.close();
-    }, 1000);
-  }
-
   private showError(msg: string): void {
     const statusBox = this.container?.querySelector('#lc-status-container') as HTMLElement;
     if (!statusBox) return;
@@ -508,49 +454,59 @@ export class SolutionModal {
   }
 
   close(): void {
-    if (this.autoCloseTimer) {
-      clearTimeout(this.autoCloseTimer);
-      this.autoCloseTimer = null;
-    }
     this.destroy();
     this.callbacks.onClose();
   }
 
   destroy(): void {
-    if (this.autoCloseTimer) {
-      clearTimeout(this.autoCloseTimer);
-      this.autoCloseTimer = null;
-    }
-    if (this.container && this.container.parentNode) {
-      this.container.parentNode.removeChild(this.container);
-      this.container = null;
-    }
+    this.host?.remove();
+    this.host = null;
+    this.container = null;
   }
 
   /**
-   * Displays a non-intrusive floating toast notification in top-right corner.
-   * Completely non-blocking and automatically fades out without requiring user clicks.
+   * Mounts the overlay inside a closed Shadow DOM so LeetCode's CSS cannot restyle it
+   * and page scripts cannot reach into it via document queries.
    */
-  static showToastNotification(filePath: string): void {
+  private mount(overlay: HTMLElement): void {
+    const host = document.createElement('div');
+    host.id = 'leet-vault-modal-host';
+    const root = host.attachShadow({ mode: 'closed' });
+    root.appendChild(overlay);
+    document.body.appendChild(host);
+    this.host = host;
+    this.container = overlay;
+  }
+
+  /**
+   * Non-blocking toast in the top-right corner (also Shadow-DOM isolated).
+   */
+  static showToastNotification(message: string, kind: 'success' | 'warning' | 'error' = 'success'): void {
     if (typeof document === 'undefined') return;
 
-    const existingToast = document.getElementById('lc-sync-toast');
-    if (existingToast && existingToast.parentNode) {
-      existingToast.parentNode.removeChild(existingToast);
-    }
+    document.getElementById('leet-vault-toast-host')?.remove();
+
+    const colors = {
+      success: { border: '#86efac', accent: '#22c55e', iconBg: '#dcfce7', icon: '#16a34a', symbol: '✓', title: 'Leet-Vault' },
+      warning: { border: '#fde68a', accent: '#f59e0b', iconBg: '#fef3c7', icon: '#b45309', symbol: '!', title: 'Leet-Vault' },
+      error: { border: '#fecaca', accent: '#ef4444', iconBg: '#fee2e2', icon: '#b91c1c', symbol: '✕', title: 'Leet-Vault' },
+    }[kind];
+
+    const host = document.createElement('div');
+    host.id = 'leet-vault-toast-host';
+    const root = host.attachShadow({ mode: 'closed' });
 
     const toast = document.createElement('div');
-    toast.id = 'lc-sync-toast';
     toast.setAttribute(
       'style',
       `
       position: fixed;
       top: 24px;
       right: 24px;
-      z-index: 10000000;
+      z-index: 2147483647;
       background: #ffffff;
-      border: 1px solid #86efac;
-      border-left: 5px solid #22c55e;
+      border: 1px solid ${colors.border};
+      border-left: 5px solid ${colors.accent};
       border-radius: 8px;
       padding: 12px 18px;
       box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.15), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
@@ -559,27 +515,35 @@ export class SolutionModal {
       gap: 12px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       pointer-events: none;
+      max-width: 360px;
       transition: opacity 0.3s ease, transform 0.3s ease;
     `
     );
 
-    const safeFile = escapeHtml(filePath);
-    toast.innerHTML = `
-      <div style="width: 28px; height: 28px; border-radius: 50%; background: #dcfce7; color: #16a34a; display: flex; align-items: center; justify-content: center; font-size: 16px; font-weight: bold; flex-shrink: 0;">✓</div>
-      <div>
-        <div style="font-size: 13px; font-weight: 600; color: #0f172a;">Saved to GitHub!</div>
-        <div style="font-size: 11px; color: #64748b; font-family: monospace; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${safeFile}</div>
-      </div>
-    `;
+    const icon = document.createElement('div');
+    icon.setAttribute(
+      'style',
+      `width: 28px; height: 28px; border-radius: 50%; background: ${colors.iconBg}; color: ${colors.icon}; display: flex; align-items: center; justify-content: center; font-size: 16px; font-weight: bold; flex-shrink: 0;`
+    );
+    icon.textContent = colors.symbol;
 
-    document.body.appendChild(toast);
+    const body = document.createElement('div');
+    const title = document.createElement('div');
+    title.setAttribute('style', 'font-size: 13px; font-weight: 600; color: #0f172a;');
+    title.textContent = colors.title;
+    const text = document.createElement('div');
+    text.setAttribute('style', 'font-size: 12px; color: #475569; word-break: break-word;');
+    text.textContent = message;
+    body.append(title, text);
+
+    toast.append(icon, body);
+    root.appendChild(toast);
+    document.body.appendChild(host);
 
     setTimeout(() => {
       toast.style.opacity = '0';
       toast.style.transform = 'translateY(-10px)';
-      setTimeout(() => {
-        if (toast.parentNode) toast.parentNode.removeChild(toast);
-      }, 350);
-    }, 2500);
+      setTimeout(() => host.remove(), 350);
+    }, kind === 'success' ? 2500 : 6000);
   }
 }

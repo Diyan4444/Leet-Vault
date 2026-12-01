@@ -1,127 +1,185 @@
-import { describe, it, expect } from 'vitest';
-import { MESSAGES } from '../src/shared/constants';
-import { validatePayload } from '../src/background/service-worker';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { MESSAGES, CONTENT_SCRIPT_MESSAGES, MAX_CODE_LENGTH } from '../src/shared/constants';
+import {
+  validatePayload,
+  classifySender,
+  isMessageAllowed,
+  buildSettingsPatch,
+} from '../src/background/service-worker';
+import { StorageService, toPublicSettings } from '../src/shared/storage';
+import { DEFAULT_SETTINGS } from '../src/shared/constants';
+import { installChromeStorage, defaultStorage } from './helpers/fake-env';
 
-describe('Service Worker Runtime Message Payload Validation', () => {
-  describe('Parameterless commands (accepted without payload)', () => {
-    const parameterlessTypes = [
-      MESSAGES.START_OAUTH_FLOW,
-      MESSAGES.GET_SETTINGS,
-      MESSAGES.OPEN_OPTIONS_PAGE,
-      MESSAGES.GET_STATUS,
-      MESSAGES.FETCH_REPOSITORIES,
-      MESSAGES.DISCONNECT_GITHUB,
-      MESSAGES.GET_PENDING_QUEUE,
-    ];
+const EXT_ID = 'abcdefghijklmnopabcdefghijklmnop';
+const EXT_ORIGIN = `chrome-extension://${EXT_ID}/`;
 
-    parameterlessTypes.forEach((type) => {
-      it(`accepts ${type} with undefined payload`, () => {
-        expect(validatePayload(type, undefined)).toBeNull();
-      });
+const validSync = () => ({
+  submission: {
+    code: 'class Solution {}',
+    language: 'cpp',
+    problem: { id: '912', slug: 'sort-an-array', title: 'Sort an Array' },
+  },
+  customSolutionName: 'Heap Sort',
+});
 
-      it(`accepts ${type} with null payload`, () => {
-        expect(validatePayload(type, null)).toBeNull();
-      });
-    });
-
-    it('accepts START_OAUTH_FLOW with optional brokerUrl payload', () => {
-      expect(validatePayload(MESSAGES.START_OAUTH_FLOW, { brokerUrl: 'https://custom-broker.example.com' })).toBeNull();
-    });
-
-    it('accepts OPEN_OPTIONS_PAGE legacy string literal', () => {
-      expect(validatePayload('OPEN_OPTIONS_PAGE', undefined)).toBeNull();
-    });
+describe('Sender classification and message authorization', () => {
+  it('trusts extension pages', () => {
+    expect(classifySender({ id: EXT_ID, url: `${EXT_ORIGIN}src/options/options.html` } as any, EXT_ID, EXT_ORIGIN)).toBe('extension');
   });
 
-  describe('Payload-bearing commands (rejected when payload is missing)', () => {
-    const payloadRequiredTypes = [
+  it('treats leetcode.com tabs as content scripts', () => {
+    const sender = { id: EXT_ID, url: 'https://leetcode.com/problems/two-sum/', tab: { id: 1 } } as any;
+    expect(classifySender(sender, EXT_ID, EXT_ORIGIN)).toBe('content');
+  });
+
+  it('rejects other extensions and other sites', () => {
+    expect(classifySender({ id: 'other', url: `${EXT_ORIGIN}x` } as any, EXT_ID, EXT_ORIGIN)).toBeNull();
+    expect(classifySender({ id: EXT_ID, url: 'https://evil.com/', tab: { id: 1 } } as any, EXT_ID, EXT_ORIGIN)).toBeNull();
+    expect(classifySender({ id: EXT_ID, url: 'https://leetcode.com.evil.com/', tab: { id: 1 } } as any, EXT_ID, EXT_ORIGIN)).toBeNull();
+  });
+
+  it('limits content scripts to the allow-list', () => {
+    for (const type of Object.values(MESSAGES)) {
+      expect(isMessageAllowed(type, 'extension')).toBe(true);
+      expect(isMessageAllowed(type, 'content')).toBe(CONTENT_SCRIPT_MESSAGES.has(type));
+      expect(isMessageAllowed(type, null)).toBe(false);
+    }
+    for (const privileged of [
+      MESSAGES.SAVE_SETTINGS,
+      MESSAGES.START_DEVICE_FLOW,
+      MESSAGES.VERIFY_AND_LINK_REPOSITORY,
+      MESSAGES.DISCONNECT_GITHUB,
+      MESSAGES.FETCH_REPOSITORIES,
+      MESSAGES.RETRY_QUEUE_ITEM,
+      MESSAGES.CLEAR_QUEUE_ITEM,
+    ]) {
+      expect(isMessageAllowed(privileged, 'content')).toBe(false);
+    }
+  });
+
+  it('removed legacy messages are not accepted from anyone', () => {
+    for (const legacy of ['LC_VALIDATE_GITHUB_TOKEN', 'LC_GET_SETTINGS', 'OPEN_OPTIONS_PAGE']) {
+      expect(isMessageAllowed(legacy, 'extension')).toBe(false);
+      expect(isMessageAllowed(legacy, 'content')).toBe(false);
+    }
+  });
+});
+
+describe('Payload validation', () => {
+  it('accepts parameterless commands', () => {
+    for (const type of [MESSAGES.GET_STATUS, MESSAGES.START_DEVICE_FLOW, MESSAGES.DISCONNECT_GITHUB, MESSAGES.OPEN_OPTIONS_PAGE]) {
+      expect(validatePayload(type, undefined)).toBeNull();
+    }
+  });
+
+  it('requires payloads where needed', () => {
+    for (const type of [
       MESSAGES.GET_DIRECTORY_STATE,
-      MESSAGES.CHECK_DUPLICATE_CODE,
       MESSAGES.SYNC_SOLUTION,
       MESSAGES.FETCH_BRANCHES,
       MESSAGES.VERIFY_AND_LINK_REPOSITORY,
       MESSAGES.RETRY_QUEUE_ITEM,
       MESSAGES.CLEAR_QUEUE_ITEM,
-      MESSAGES.VALIDATE_GITHUB_TOKEN,
       MESSAGES.SAVE_SETTINGS,
-    ];
-
-    payloadRequiredTypes.forEach((type) => {
-      it(`rejects ${type} when payload is undefined`, () => {
-        const err = validatePayload(type, undefined);
-        expect(err).toBe('Missing message payload');
-      });
-
-      it(`rejects ${type} when payload is null`, () => {
-        const err = validatePayload(type, null);
-        expect(err).toBe('Missing message payload');
-      });
-    });
+    ]) {
+      expect(validatePayload(type, undefined)).toBeTruthy();
+      expect(validatePayload(type, null)).toBeTruthy();
+    }
   });
 
-  describe('Payload schema enforcement (rejects malformed payloads)', () => {
-    it('rejects GET_DIRECTORY_STATE with invalid types', () => {
-      expect(validatePayload(MESSAGES.GET_DIRECTORY_STATE, { problemId: 123, problemSlug: 'two-sum' })).toContain('Invalid payload');
-      expect(validatePayload(MESSAGES.GET_DIRECTORY_STATE, { problemId: '1', problemSlug: null })).toContain('Invalid payload');
-    });
-
-    it('rejects CHECK_DUPLICATE_CODE with invalid types', () => {
-      expect(validatePayload(MESSAGES.CHECK_DUPLICATE_CODE, { code: 123, files: [] })).toContain('Invalid payload');
-      expect(validatePayload(MESSAGES.CHECK_DUPLICATE_CODE, { code: 'abc', files: 'not-array' })).toContain('Invalid payload');
-    });
-
-    it('rejects SYNC_SOLUTION with missing submission data', () => {
-      expect(validatePayload(MESSAGES.SYNC_SOLUTION, {})).toContain('Invalid payload');
-      expect(validatePayload(MESSAGES.SYNC_SOLUTION, { submission: { code: 'code' } })).toContain('Invalid payload');
-    });
-
-    it('rejects FETCH_BRANCHES and VERIFY_AND_LINK_REPOSITORY with missing owner/repo', () => {
-      expect(validatePayload(MESSAGES.FETCH_BRANCHES, { owner: 'user' })).toContain('Invalid payload');
-      expect(validatePayload(MESSAGES.VERIFY_AND_LINK_REPOSITORY, { repo: 'repo' })).toContain('Invalid payload');
-    });
-
-    it('rejects RETRY_QUEUE_ITEM and CLEAR_QUEUE_ITEM with missing id', () => {
-      expect(validatePayload(MESSAGES.RETRY_QUEUE_ITEM, {})).toContain('Invalid payload');
-      expect(validatePayload(MESSAGES.CLEAR_QUEUE_ITEM, { id: 123 })).toContain('Invalid payload');
-    });
-
-    it('rejects VALIDATE_GITHUB_TOKEN with missing token', () => {
-      expect(validatePayload(MESSAGES.VALIDATE_GITHUB_TOKEN, {})).toContain('Invalid payload');
-      expect(validatePayload(MESSAGES.VALIDATE_GITHUB_TOKEN, { token: 12345 })).toContain('Invalid payload');
-    });
+  it('accepts a well-formed SYNC_SOLUTION', () => {
+    expect(validatePayload(MESSAGES.SYNC_SOLUTION, validSync())).toBeNull();
   });
 
-  describe('Valid payloads (accepted)', () => {
-    it('accepts valid GET_DIRECTORY_STATE', () => {
-      expect(validatePayload(MESSAGES.GET_DIRECTORY_STATE, { problemId: '1', problemSlug: 'two-sum' })).toBeNull();
-    });
+  it('rejects malformed or oversized SYNC_SOLUTION payloads', () => {
+    const noTitle = validSync();
+    (noTitle.submission.problem as any).title = undefined;
+    expect(validatePayload(MESSAGES.SYNC_SOLUTION, noTitle)).toBeTruthy();
 
-    it('accepts valid CHECK_DUPLICATE_CODE', () => {
-      expect(validatePayload(MESSAGES.CHECK_DUPLICATE_CODE, { code: 'int main(){}', files: [] })).toBeNull();
-    });
+    const empty = validSync();
+    empty.submission.code = '';
+    expect(validatePayload(MESSAGES.SYNC_SOLUTION, empty)).toBeTruthy();
 
-    it('accepts valid SYNC_SOLUTION', () => {
-      expect(validatePayload(MESSAGES.SYNC_SOLUTION, {
-        submission: {
-          code: 'int main(){}',
-          problem: { id: '1', title: 'Two Sum', slug: 'two-sum', url: 'https://leetcode.com' },
-          language: 'cpp',
-        },
-      })).toBeNull();
-    });
+    const huge = validSync();
+    huge.submission.code = 'x'.repeat(MAX_CODE_LENGTH + 1);
+    expect(validatePayload(MESSAGES.SYNC_SOLUTION, huge)).toBeTruthy();
 
-    it('accepts valid FETCH_BRANCHES and VERIFY_AND_LINK_REPOSITORY', () => {
-      expect(validatePayload(MESSAGES.FETCH_BRANCHES, { owner: 'user', repo: 'repo' })).toBeNull();
-      expect(validatePayload(MESSAGES.VERIFY_AND_LINK_REPOSITORY, { owner: 'user', repo: 'repo', branch: 'main' })).toBeNull();
-    });
+    const longName = validSync();
+    longName.customSolutionName = 'a'.repeat(101);
+    expect(validatePayload(MESSAGES.SYNC_SOLUTION, longName)).toBeTruthy();
 
-    it('accepts valid RETRY_QUEUE_ITEM and CLEAR_QUEUE_ITEM', () => {
-      expect(validatePayload(MESSAGES.RETRY_QUEUE_ITEM, { id: 'item_123' })).toBeNull();
-      expect(validatePayload(MESSAGES.CLEAR_QUEUE_ITEM, { id: 'item_123' })).toBeNull();
-    });
+    const badForce = { ...validSync(), forceSaveAnyway: 'yes' };
+    expect(validatePayload(MESSAGES.SYNC_SOLUTION, badForce)).toBeTruthy();
+  });
 
-    it('accepts valid VALIDATE_GITHUB_TOKEN', () => {
-      expect(validatePayload(MESSAGES.VALIDATE_GITHUB_TOKEN, { token: 'ghp_abc123' })).toBeNull();
-    });
+  it('validates other payload shapes', () => {
+    expect(validatePayload(MESSAGES.GET_DIRECTORY_STATE, { problemId: 912, problemSlug: 'x' })).toBeTruthy();
+    expect(validatePayload(MESSAGES.GET_DIRECTORY_STATE, { problemId: '912', problemSlug: 'x' })).toBeNull();
+    expect(validatePayload(MESSAGES.FETCH_BRANCHES, { owner: '', repo: 'r' })).toBeTruthy();
+    expect(validatePayload(MESSAGES.VERIFY_AND_LINK_REPOSITORY, { owner: 'o', repo: 'r' })).toBeNull();
+    expect(validatePayload(MESSAGES.RETRY_QUEUE_ITEM, { id: 5 })).toBeTruthy();
+    expect(validatePayload(MESSAGES.CLEAR_QUEUE_ITEM, { id: 'q' })).toBeNull();
+  });
+});
+
+describe('Settings exposure and updates', () => {
+  beforeEach(() => {
+    installChromeStorage(defaultStorage());
+  });
+
+  it('never includes the token in public settings or status', async () => {
+    const status = await StorageService.getAuthoritativeStatus();
+    expect(status.connection.connected).toBe(true);
+    expect('githubToken' in status.settings).toBe(false);
+    expect(JSON.stringify(status)).not.toContain('gho_test');
+    expect('githubToken' in toPublicSettings({ ...DEFAULT_SETTINGS, githubToken: 't' })).toBe(false);
+  });
+
+  it('SAVE_SETTINGS cannot set the token, verification or repository identity', async () => {
+    const current = await StorageService.getSettings();
+    const patch = buildSettingsPatch(
+      {
+        autoSync: true,
+        theme: 'dark',
+        branch: 'dev',
+        rootFolder: '../../x/./y',
+        ...({ githubToken: 'evil', repoConfig: { owner: 'attacker', repo: 'r', verified: true }, oauthBrokerUrl: 'https://evil.vercel.app' } as any),
+      },
+      current
+    );
+    expect(patch.autoSync).toBe(true);
+    expect(patch.theme).toBe('dark');
+    expect((patch as any).githubToken).toBeUndefined();
+    expect((patch as any).oauthBrokerUrl).toBeUndefined();
+    expect(patch.repoConfig?.owner).toBe('me');
+    expect(patch.repoConfig?.repo).toBe('lc');
+    expect(patch.repoConfig?.branch).toBe('dev');
+    expect(patch.repoConfig?.rootFolder).toBe('x/y');
+    expect(patch.repoConfig?.verified).toBe(current.repoConfig.verified);
+  });
+
+  it('toggling owner-only mode forces re-verification', async () => {
+    const current = await StorageService.getSettings();
+    const patch = buildSettingsPatch({ ownerOnlyMode: true }, current);
+    expect(patch.repoConfig?.verifiedAt).toBeUndefined();
+  });
+
+  it('unlinking clears the repository', async () => {
+    const current = await StorageService.getSettings();
+    const patch = buildSettingsPatch({ unlinkRepository: true }, current);
+    expect(patch.repoConfig).toMatchObject({ owner: '', repo: '', verified: false });
+  });
+
+  it('concurrent saves do not lose each other', async () => {
+    await Promise.all([
+      StorageService.saveSettings({ autoSync: true }),
+      StorageService.saveSettings({ theme: 'dark' }),
+      StorageService.addSyncHistory({ id: 'a' } as any),
+      StorageService.addSyncHistory({ id: 'b' } as any),
+    ]);
+    const s = await StorageService.getSettings();
+    expect(s.autoSync).toBe(true);
+    expect(s.theme).toBe('dark');
+    expect((await StorageService.getSyncHistory()).map((h) => h.id).sort()).toEqual(['a', 'b']);
   });
 });

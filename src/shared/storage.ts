@@ -1,119 +1,148 @@
-import { ExtensionSettings, GitHubUser, SyncHistoryItem, PendingQueueItem, ConnectionState } from './types';
+import {
+  ExtensionSettings,
+  GitHubUser,
+  SyncHistoryItem,
+  PendingQueueItem,
+  ConnectionState,
+  PublicSettings,
+} from './types';
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from './constants';
 
+function hasStorage(): boolean {
+  return typeof chrome !== 'undefined' && !!chrome.storage?.local;
+}
+
+/**
+ * Serializes read-modify-write cycles on chrome.storage within this JS context.
+ * Without it, two concurrent updates (e.g. an alarm retry and a manual retry)
+ * read the same snapshot and the second write silently discards the first.
+ */
+let lockChain: Promise<unknown> = Promise.resolve();
+function withLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = lockChain.then(fn, fn);
+  lockChain = run.catch(() => undefined);
+  return run;
+}
+
+/** Strips the GitHub token so settings can be handed to any non-background context. */
+export function toPublicSettings(settings: ExtensionSettings): PublicSettings {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { githubToken: _omit, ...rest } = settings;
+  return rest;
+}
+
+function mergeSettings(stored: Partial<ExtensionSettings> | undefined): ExtensionSettings {
+  const s = stored || {};
+  return {
+    ...DEFAULT_SETTINGS,
+    ...s,
+    repoConfig: { ...DEFAULT_SETTINGS.repoConfig, ...(s.repoConfig || {}) },
+  };
+}
+
 export class StorageService {
-  /**
-   * Loads settings from chrome.storage.local
-   */
   static async getSettings(): Promise<ExtensionSettings> {
-    if (typeof chrome === 'undefined' || !chrome.storage?.local) {
-      return DEFAULT_SETTINGS;
-    }
+    if (!hasStorage()) return mergeSettings(undefined);
     const result = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS);
-    return { ...DEFAULT_SETTINGS, ...(result[STORAGE_KEYS.SETTINGS] || {}) };
+    return mergeSettings(result[STORAGE_KEYS.SETTINGS]);
   }
 
-  /**
-   * Saves settings to chrome.storage.local
-   */
-  static async saveSettings(settings: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
-    const current = await this.getSettings();
-    const updated = { ...current, ...settings };
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      await chrome.storage.local.set({ [STORAGE_KEYS.SETTINGS]: updated });
-    }
-    return updated;
+  static saveSettings(settings: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
+    return withLock(async () => {
+      const current = await this.getSettings();
+      const updated: ExtensionSettings = { ...current, ...settings };
+      if (settings.repoConfig) {
+        updated.repoConfig = { ...current.repoConfig, ...settings.repoConfig };
+      }
+      if (hasStorage()) {
+        await chrome.storage.local.set({ [STORAGE_KEYS.SETTINGS]: updated });
+      }
+      return updated;
+    });
   }
 
-  /**
-   * Gets authenticated GitHub user profile
-   */
   static async getGitHubUser(): Promise<GitHubUser | null> {
-    if (typeof chrome === 'undefined' || !chrome.storage?.local) {
-      return null;
-    }
+    if (!hasStorage()) return null;
     const result = await chrome.storage.local.get(STORAGE_KEYS.GITHUB_USER);
     return result[STORAGE_KEYS.GITHUB_USER] || null;
   }
 
-  /**
-   * Saves authenticated GitHub user profile
-   */
   static async saveGitHubUser(user: GitHubUser | null): Promise<void> {
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    if (hasStorage()) {
       await chrome.storage.local.set({ [STORAGE_KEYS.GITHUB_USER]: user });
     }
   }
 
-  /**
-   * Gets sync history
-   */
   static async getSyncHistory(): Promise<SyncHistoryItem[]> {
-    if (typeof chrome === 'undefined' || !chrome.storage?.local) {
-      return [];
-    }
+    if (!hasStorage()) return [];
     const result = await chrome.storage.local.get(STORAGE_KEYS.SYNC_HISTORY);
     return result[STORAGE_KEYS.SYNC_HISTORY] || [];
   }
 
-  /**
-   * Appends an item to sync history (keeps latest 50)
-   */
-  static async addSyncHistory(item: SyncHistoryItem): Promise<void> {
-    const history = await this.getSyncHistory();
-    const updated = [item, ...history.filter((h) => h.id !== item.id)].slice(0, 50);
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      await chrome.storage.local.set({ [STORAGE_KEYS.SYNC_HISTORY]: updated });
-    }
+  /** Prepends an item to sync history (keeps the latest 50). */
+  static addSyncHistory(item: SyncHistoryItem): Promise<void> {
+    return withLock(async () => {
+      const history = await this.getSyncHistory();
+      const updated = [item, ...history.filter((h) => h.id !== item.id)].slice(0, 50);
+      if (hasStorage()) {
+        await chrome.storage.local.set({ [STORAGE_KEYS.SYNC_HISTORY]: updated });
+      }
+    });
   }
 
-  /**
-   * Gets pending sync queue items
-   */
   static async getPendingQueue(): Promise<PendingQueueItem[]> {
-    if (typeof chrome === 'undefined' || !chrome.storage?.local) {
-      return [];
-    }
+    if (!hasStorage()) return [];
     const result = await chrome.storage.local.get(STORAGE_KEYS.PENDING_QUEUE);
     return result[STORAGE_KEYS.PENDING_QUEUE] || [];
   }
 
-  /**
-   * Adds an item to pending sync queue
-   */
-  static async enqueuePendingItem(item: PendingQueueItem): Promise<void> {
-    const queue = await this.getPendingQueue();
-    const updated = [...queue.filter((q) => q.id !== item.id), item];
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      await chrome.storage.local.set({ [STORAGE_KEYS.PENDING_QUEUE]: updated });
+  private static async writeQueue(queue: PendingQueueItem[]): Promise<void> {
+    if (hasStorage()) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.PENDING_QUEUE]: queue });
     }
   }
 
-  /**
-   * Removes an item from pending sync queue
-   */
-  static async removePendingItem(id: string): Promise<void> {
-    const queue = await this.getPendingQueue();
-    const updated = queue.filter((item) => item.id !== id);
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      await chrome.storage.local.set({ [STORAGE_KEYS.PENDING_QUEUE]: updated });
-    }
+  static enqueuePendingItem(item: PendingQueueItem): Promise<void> {
+    return withLock(async () => {
+      const queue = await this.getPendingQueue();
+      await this.writeQueue([...queue.filter((q) => q.id !== item.id), item]);
+    });
   }
 
   /**
-   * Optimized batch reader: retrieves settings, authenticated user, and queue in a single storage read
+   * Applies a patch to one queue item against the *current* stored queue,
+   * so items enqueued meanwhile are never lost. No-op if the item is gone.
+   */
+  static updatePendingItem(id: string, patch: Partial<PendingQueueItem>): Promise<void> {
+    return withLock(async () => {
+      const queue = await this.getPendingQueue();
+      if (!queue.some((q) => q.id === id)) return;
+      await this.writeQueue(queue.map((q) => (q.id === id ? { ...q, ...patch, id } : q)));
+    });
+  }
+
+  static removePendingItem(id: string): Promise<void> {
+    return withLock(async () => {
+      const queue = await this.getPendingQueue();
+      await this.writeQueue(queue.filter((item) => item.id !== id));
+    });
+  }
+
+  /**
+   * Batch read of settings, user, queue and history. Settings are returned
+   * WITHOUT the token, so the result is safe to send to any extension context.
    */
   static async getAuthoritativeStatus(): Promise<{
     connection: ConnectionState;
-    settings: ExtensionSettings;
+    settings: PublicSettings;
     user: GitHubUser | null;
     pendingQueue: PendingQueueItem[];
     recentSolutions: SyncHistoryItem[];
   }> {
-    if (typeof chrome === 'undefined' || !chrome.storage?.local) {
+    if (!hasStorage()) {
       return {
         connection: { connected: false, repositoryVerified: false, hasPushAccess: false },
-        settings: DEFAULT_SETTINGS,
+        settings: toPublicSettings(mergeSettings(undefined)),
         user: null,
         pendingQueue: [],
         recentSolutions: [],
@@ -127,16 +156,14 @@ export class StorageService {
       STORAGE_KEYS.SYNC_HISTORY,
     ]);
 
-    const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, ...(res[STORAGE_KEYS.SETTINGS] || {}) };
+    const settings = mergeSettings(res[STORAGE_KEYS.SETTINGS]);
     const user: GitHubUser | null = res[STORAGE_KEYS.GITHUB_USER] || null;
     const pendingQueue: PendingQueueItem[] = res[STORAGE_KEYS.PENDING_QUEUE] || [];
     const recentSolutions: SyncHistoryItem[] = res[STORAGE_KEYS.SYNC_HISTORY] || [];
 
-    const isConnected = !!(settings.githubToken && user);
     const repoCfg = settings.repoConfig;
-
     const connection: ConnectionState = {
-      connected: isConnected,
+      connected: !!(settings.githubToken && user),
       githubUserId: user?.id,
       githubUsername: user?.login,
       githubAvatarUrl: user?.avatarUrl,
@@ -145,11 +172,12 @@ export class StorageService {
       repositoryUrl: repoCfg.owner && repoCfg.repo ? `https://github.com/${repoCfg.owner}/${repoCfg.repo}` : '',
       repositoryVerified: !!repoCfg.verified,
       hasPushAccess: !!repoCfg.verified,
+      isOwner: !!(user && repoCfg.owner && user.login.toLowerCase() === repoCfg.owner.toLowerCase()),
       selectedBranch: repoCfg.branch || 'main',
       verifiedAt: repoCfg.verifiedAt,
       lastVerifiedAt: repoCfg.verifiedAt,
     };
 
-    return { connection, settings, user, pendingQueue, recentSolutions };
+    return { connection, settings: toPublicSettings(settings), user, pendingQueue, recentSolutions };
   }
 }

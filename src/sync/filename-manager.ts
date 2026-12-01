@@ -1,5 +1,6 @@
 import { ExistingSolutionFile } from '../shared/types';
 import { resolveLanguage } from '../leetcode/language-map';
+import { sanitizeSolutionName } from '../utils/sanitize';
 
 export class FilenameManager {
   /**
@@ -80,14 +81,7 @@ export class FilenameManager {
       };
     }
 
-    // Sanitize user-provided name
-    const sanitizedBase = trimmed
-      .toLowerCase()
-      .replace(/[\s_]+/g, '-')
-      .replace(/[^a-z0-9-]/g, '')
-      .replace(/-+/g, '-')
-      .replace(/^-+|-+$/g, '');
-
+    const sanitizedBase = sanitizeSolutionName(trimmed);
     const baseName = sanitizedBase || 'solution';
     return {
       fileName: `${baseName}${langConfig.extension}`,

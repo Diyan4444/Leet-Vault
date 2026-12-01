@@ -1,316 +1,125 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { SyncManager } from '../src/sync/sync-manager';
 import { StorageService } from '../src/shared/storage';
 import { STORAGE_KEYS } from '../src/shared/constants';
 import { SyncRequest, PendingQueueItem } from '../src/shared/types';
+import { FakeGitHub, installChromeStorage, defaultStorage } from './helpers/fake-env';
 
-(global as any).chrome = {
-  storage: {
-    local: {
-      get: vi.fn(),
-      set: vi.fn(),
-    },
+const req = (code = 'int main() { return 0; }', name = 'Quick Sort'): SyncRequest => ({
+  submission: {
+    submissionId: '123',
+    problem: { id: '912', slug: 'sort-an-array', title: 'Sort an Array', url: 'https://leetcode.com/problems/sort-an-array/', difficulty: 'Medium' },
+    code,
+    language: 'cpp',
+    status: 'Accepted',
+    runtime: '12 ms',
+    memory: '20 MB',
+    timestamp: 0,
   },
-};
-
-describe('Pending Sync Queue and Retry Actions', () => {
-  let mockStorage: Record<string, any> = {};
-  const originalFetch = global.fetch;
-
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    mockStorage = {
-      [STORAGE_KEYS.SETTINGS]: {
-        githubToken: 'valid_token',
-        repoConfig: {
-          owner: 'testowner',
-          repo: 'testrepo',
-          branch: 'main',
-          rootFolder: '',
-          verified: true,
-        },
-        syncOnlyAccepted: true,
-        duplicateDetection: true,
-        autoSync: false,
-        generateProblemReadme: true,
-        updateRootReadme: true,
-        theme: 'system',
-      },
-      [STORAGE_KEYS.GITHUB_USER]: {
-        login: 'testowner',
-        id: 12345,
-      },
-      [STORAGE_KEYS.PENDING_QUEUE]: [],
-    };
-
-    (chrome.storage.local.get as any).mockImplementation((key: string, cb?: any) => {
-      const data = { [key]: mockStorage[key] };
-      if (cb) cb(data);
-      return Promise.resolve(data);
-    });
-
-    (chrome.storage.local.set as any).mockImplementation((items: Record<string, any>, cb?: any) => {
-      Object.assign(mockStorage, items);
-      if (cb) cb();
-      return Promise.resolve();
-    });
-  });
-
-  afterEach(() => {
-    global.fetch = originalFetch;
-  });
-
-  const mockRequest: SyncRequest = {
-    submission: {
-      submissionId: 'sub_123',
-      problem: {
-        id: '912',
-        slug: 'sort-an-array',
-        title: 'Sort an Array',
-        url: 'https://leetcode.com/problems/sort-an-array/',
-        difficulty: 'Medium',
-      },
-      code: 'int main() { return 0; }',
-      language: 'cpp',
-      status: 'Accepted',
-      runtime: '12 ms',
-      memory: '20 MB',
-      timestamp: Date.now(),
-    },
-    customSolutionName: 'Quick Sort',
-  };
-
-  it('enqueues item into pending queue when GitHub upload encounters a temporary network error', async () => {
-    // Mock repo verify & branch check succeeding
-    global.fetch = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        json: async () => ({
-          id: 123,
-          full_name: 'testowner/testrepo',
-          default_branch: 'main',
-          permissions: { push: true, admin: true },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        json: async () => ({ name: 'main' }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 404, // getProblemDirectoryState returns empty
-        headers: new Headers(),
-        json: async () => ({ message: 'Not Found' }),
-      })
-      .mockRejectedValueOnce(new Error('Failed to fetch (network offline)'));
-
-    const result = await SyncManager.syncSolution(mockRequest);
-
-    expect(result.success).toBe(false);
-    expect(result.queuedForRetry).toBe(true);
-
-    const queue = await StorageService.getPendingQueue();
-    expect(queue.length).toBe(1);
-    expect(queue[0].request.customSolutionName).toBe('Quick Sort');
-    expect(queue[0].error).toContain('Failed to fetch');
-    expect(queue[0].retryCount).toBe(0);
-  });
-
-  it('retries queued item and removes it on successful sync', async () => {
-    const queueItem: PendingQueueItem = {
-      id: 'queue_1',
-      createdAt: Date.now(),
-      request: mockRequest,
-      error: 'Temporary 500 server error',
-      retryCount: 1,
-      repositoryOwner: 'testowner',
-      repositoryName: 'testrepo',
-      branch: 'main',
-    };
-    mockStorage[STORAGE_KEYS.PENDING_QUEUE] = [queueItem];
-
-    // Mock all calls succeeding on retry:
-    // 1. verifyRepoWriteAccess
-    // 2. getBranch
-    // 3. getProblemDirectoryState
-    // 4. putFile (solution)
-    // 5. getFileContent (README)
-    // 6. putFile (problem README)
-    // 7. getFileContent (root README)
-    // 8. putFile (root README)
-    global.fetch = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        json: async () => ({
-          id: 123,
-          full_name: 'testowner/testrepo',
-          permissions: { push: true, admin: true },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        json: async () => ({ name: 'main' }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 404,
-        headers: new Headers(),
-        json: async () => ({ message: 'Not Found' }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 201,
-        headers: new Headers(),
-        json: async () => ({
-          content: { sha: 'sha_new_solution' },
-          commit: { sha: 'commit_123' },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 404,
-        headers: new Headers(),
-        json: async () => ({ message: 'Not Found' }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 201,
-        headers: new Headers(),
-        json: async () => ({
-          content: { sha: 'sha_readme' },
-          commit: { sha: 'commit_readme' },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 404,
-        headers: new Headers(),
-        json: async () => ({ message: 'Not Found' }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 201,
-        headers: new Headers(),
-        json: async () => ({
-          content: { sha: 'sha_root' },
-          commit: { sha: 'commit_root' },
-        }),
-      });
-
-    const result = await SyncManager.retryPendingItem('queue_1');
-    expect(result.success).toBe(true);
-
-    const queueAfter = await StorageService.getPendingQueue();
-    expect(queueAfter.length).toBe(0);
-  });
-
-  it('updates attemptCount and retains item in queue if retry fails', async () => {
-    const queueItem: PendingQueueItem = {
-      id: 'queue_fail_1',
-      createdAt: Date.now(),
-      request: mockRequest,
-      error: 'First error',
-      retryCount: 0,
-    };
-    mockStorage[STORAGE_KEYS.PENDING_QUEUE] = [queueItem];
-
-    // Mock API failing during retry (e.g. branch missing)
-    global.fetch = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        json: async () => ({
-          id: 123,
-          full_name: 'testowner/testrepo',
-          permissions: { push: true, admin: true },
-        }),
-      })
-      .mockRejectedValueOnce(new Error('Branch not found'));
-
-    const result = await SyncManager.retryPendingItem('queue_fail_1');
-    expect(result.success).toBe(false);
-
-    const queueAfter = await StorageService.getPendingQueue();
-    expect(queueAfter.length).toBe(1);
-    expect(queueAfter[0].retryCount).toBe(1);
-    expect(queueAfter[0].error).toContain('Selected branch "main" does not exist');
-  });
-
-  it('updates existing queue item without spawning duplicate when retry encounters temporary error', async () => {
-    const queueItem: PendingQueueItem = {
-      id: 'queue_retry_temp_1',
-      createdAt: Date.now(),
-      request: mockRequest,
-      error: 'Previous temporary network error',
-      retryCount: 0,
-    };
-    mockStorage[STORAGE_KEYS.PENDING_QUEUE] = [queueItem];
-
-    // Mock API failing with temporary network error
-    global.fetch = vi.fn().mockRejectedValue(new Error('Failed to fetch (network offline)'));
-
-    const result = await SyncManager.retryPendingItem('queue_retry_temp_1');
-    expect(result.success).toBe(false);
-
-    const queueAfter = await StorageService.getPendingQueue();
-    expect(queueAfter.length).toBe(1);
-    expect(queueAfter[0].id).toBe('queue_retry_temp_1');
-    expect(queueAfter[0].retryCount).toBe(1);
-    expect(queueAfter[0].error).toContain('Failed to fetch');
-  });
-
-  it('removes item from queue when manually cleared', async () => {
-    mockStorage[STORAGE_KEYS.PENDING_QUEUE] = [
-      { id: 'item_to_remove', createdAt: Date.now(), request: mockRequest, retryCount: 0 },
-    ];
-
-    await StorageService.removePendingItem('item_to_remove');
-
-    const queue = await StorageService.getPendingQueue();
-    expect(queue.length).toBe(0);
-  });
-
-  it('processPendingQueueAutoRetry respects exponential backoff and skips items too recent', async () => {
-    // Item created just 1 second ago with retryCount 1 (needs at least 120s backoff)
-    const recentItem: PendingQueueItem = {
-      id: 'recent_1',
-      createdAt: Date.now() - 1000,
-      lastAttemptAt: Date.now() - 1000,
-      request: mockRequest,
-      retryCount: 1,
-    };
-    mockStorage[STORAGE_KEYS.PENDING_QUEUE] = [recentItem];
-
-    const result = await SyncManager.processPendingQueueAutoRetry(5);
-    expect(result.skipped).toBe(1);
-    expect(result.processed).toBe(0);
-  });
-
-  it('processPendingQueueAutoRetry skips items that reached maxRetries', async () => {
-    const deadLetterItem: PendingQueueItem = {
-      id: 'dead_1',
-      createdAt: Date.now() - 1000000,
-      lastAttemptAt: Date.now() - 500000,
-      request: mockRequest,
-      retryCount: 5,
-    };
-    mockStorage[STORAGE_KEYS.PENDING_QUEUE] = [deadLetterItem];
-
-    const result = await SyncManager.processPendingQueueAutoRetry(5);
-    expect(result.skipped).toBe(1);
-    expect(result.processed).toBe(0);
-  });
+  customSolutionName: name,
 });
 
+const queued = (id: string, overrides: Partial<PendingQueueItem> = {}): PendingQueueItem => ({
+  id,
+  createdAt: Date.now() - 10 * 60 * 1000,
+  lastAttemptAt: Date.now() - 10 * 60 * 1000,
+  request: req(),
+  retryCount: 0,
+  ...overrides,
+});
+
+describe('Pending queue and retries', () => {
+  let gh: FakeGitHub;
+  let store: Record<string, any>;
+
+  beforeEach(() => {
+    store = installChromeStorage(defaultStorage());
+    gh = new FakeGitHub();
+    gh.install();
+  });
+
+  it('queues network failures (status-based, not message text)', async () => {
+    gh.fail((m, p) => m === 'POST' && p.endsWith('/git/trees'), 0);
+    const res = await SyncManager.syncSolution(req());
+    expect(res.queuedForRetry).toBe(true);
+    expect(store[STORAGE_KEYS.PENDING_QUEUE]).toHaveLength(1);
+  });
+
+  it('queues 5xx and rate limits, but not 422 validation errors', async () => {
+    gh.fail((m, p) => m === 'POST' && p.endsWith('/git/trees'), 502);
+    expect((await SyncManager.syncSolution(req('a', 'A'))).queuedForRetry).toBe(true);
+
+    gh.fail((m, p) => m === 'POST' && p.endsWith('/git/trees'), 403, 1, { message: 'You have exceeded a secondary rate limit' });
+    expect((await SyncManager.syncSolution(req('b', 'B'))).queuedForRetry).toBe(true);
+
+    gh.fail((m, p) => m === 'POST' && p.endsWith('/git/trees'), 422, 1, { message: 'Invalid tree' });
+    const res = await SyncManager.syncSolution(req('c', 'C'));
+    expect(res.queuedForRetry).toBeFalsy();
+    expect(store[STORAGE_KEYS.PENDING_QUEUE]).toHaveLength(2);
+  });
+
+  it('queues when write-access verification itself hits a network error', async () => {
+    store[STORAGE_KEYS.SETTINGS].repoConfig.verifiedAt = 0;
+    gh.fail((m, p) => m === 'GET' && p === '/repos/me/lc', 0);
+    const res = await SyncManager.syncSolution(req());
+    expect(res.queuedForRetry).toBe(true);
+  });
+
+  it('retry removes the item on success', async () => {
+    store[STORAGE_KEYS.PENDING_QUEUE] = [queued('q1')];
+    const res = await SyncManager.retryPendingItem('q1');
+    expect(res.success).toBe(true);
+    expect(store[STORAGE_KEYS.PENDING_QUEUE]).toHaveLength(0);
+    expect(gh.headFiles().get('0912-sort-an-array/quick-sort.cpp')).toBeDefined();
+  });
+
+  it('retry does not duplicate a save that already landed', async () => {
+    await SyncManager.syncSolution(req());
+    const commits = gh.commitCount();
+    store[STORAGE_KEYS.SETTINGS].duplicateDetection = false; // retries check anyway
+    store[STORAGE_KEYS.PENDING_QUEUE] = [queued('q1')];
+
+    const res = await SyncManager.retryPendingItem('q1');
+    expect(res.success).toBe(true);
+    expect(res.alreadySynced).toBe(true);
+    expect(gh.commitCount()).toBe(commits);
+    expect(store[STORAGE_KEYS.PENDING_QUEUE]).toHaveLength(0);
+  });
+
+  it('failed retry increments the count without duplicating the item', async () => {
+    store[STORAGE_KEYS.PENDING_QUEUE] = [queued('q1')];
+    gh.fail((m, p) => m === 'POST' && p.endsWith('/git/trees'), 503);
+    const res = await SyncManager.retryPendingItem('q1');
+    expect(res.success).toBe(false);
+    const q = store[STORAGE_KEYS.PENDING_QUEUE];
+    expect(q).toHaveLength(1);
+    expect(q[0].retryCount).toBe(1);
+  });
+
+  it('auto-retry never drops items enqueued while it runs', async () => {
+    store[STORAGE_KEYS.PENDING_QUEUE] = [queued('q1')];
+    gh.beforeRefUpdate = () => {
+      // Another sync fails and enqueues while the auto-retry is mid-flight.
+      void StorageService.enqueuePendingItem(queued('late', { createdAt: Date.now(), lastAttemptAt: Date.now() }));
+    };
+    const stats = await SyncManager.processPendingQueueAutoRetry(5);
+    expect(stats.succeeded).toBe(1);
+    const ids = (await StorageService.getPendingQueue()).map((q) => q.id);
+    expect(ids).toEqual(['late']);
+  });
+
+  it('respects backoff and the retry cap', async () => {
+    store[STORAGE_KEYS.PENDING_QUEUE] = [
+      queued('recent', { lastAttemptAt: Date.now() }),
+      queued('capped', { retryCount: 5 }),
+    ];
+    const stats = await SyncManager.processPendingQueueAutoRetry(5);
+    expect(stats).toEqual({ processed: 0, succeeded: 0, failed: 0, skipped: 2 });
+  });
+
+  it('manual clear removes the item', async () => {
+    store[STORAGE_KEYS.PENDING_QUEUE] = [queued('q1'), queued('q2')];
+    await StorageService.removePendingItem('q1');
+    expect(store[STORAGE_KEYS.PENDING_QUEUE].map((q: PendingQueueItem) => q.id)).toEqual(['q2']);
+  });
+});

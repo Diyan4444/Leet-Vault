@@ -116,4 +116,43 @@ Remember to handle negative numbers in partition step!
     expect(updated).toContain('| 1 | Heap Sort | [heap-sort.cpp](./heap-sort.cpp) | C++ | 12 ms | 20 MB |');
     expect(updated).not.toContain('Old Sol');
   });
+
+  it('round-trips the solutions table, including escaped pipes', () => {
+    const md = ReadmeGenerator.generateProblemReadme(problem, [
+      { number: 1, name: 'Heap | Sort', filename: 'heap-sort.cpp', language: 'C++', runtime: '12 ms', memory: '20 MB' },
+      { number: 2, name: 'Merge Sort', filename: 'merge-sort.py', language: 'Python3' },
+    ]);
+    const rows = ReadmeGenerator.parseProblemReadmeRows(md);
+    expect(rows).toEqual([
+      { name: 'Heap | Sort', filename: 'heap-sort.cpp', language: 'C++', runtime: '12 ms', memory: '20 MB' },
+      { name: 'Merge Sort', filename: 'merge-sort.py', language: 'Python3', runtime: undefined, memory: undefined },
+    ]);
+  });
+
+  it('builds rows from real folder files, dropping deleted files and adding untracked ones', () => {
+    const rows = ReadmeGenerator.buildSolutionRows(
+      ['README.md', 'heap-sort.cpp', 'extra.java'],
+      [
+        { name: 'Heap Sort', filename: 'heap-sort.cpp', runtime: '1 ms' },
+        { name: 'Gone', filename: 'deleted.cpp' },
+      ],
+      { filename: 'quick-sort.cpp', name: 'Quick Sort', language: 'C++', runtime: '5 ms' },
+      () => 'Lang'
+    );
+    expect(rows.map((r) => [r.number, r.filename, r.runtime])).toEqual([
+      [1, 'heap-sort.cpp', '1 ms'],
+      [2, 'extra.java', undefined],
+      [3, 'quick-sort.cpp', '5 ms'],
+    ]);
+  });
+
+  it('parses root README rows including non-numeric IDs', () => {
+    const md = ReadmeGenerator.updateRootReadmeContent('', [
+      { id: '912', title: 'Sort an Array', folder: '0912-sort-an-array', difficulty: 'Medium', count: 2 },
+      { id: 'LCP 01', title: 'Guess', folder: 'LCP-01-guess', count: 1 },
+    ]);
+    const map = ReadmeGenerator.parseRootReadmeRows(md);
+    expect(map.get('912')).toMatchObject({ count: 2, difficulty: 'Medium' });
+    expect(map.get('LCP 01')).toMatchObject({ count: 1, difficulty: undefined });
+  });
 });

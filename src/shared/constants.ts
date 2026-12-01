@@ -1,7 +1,6 @@
 import { ExtensionSettings } from './types';
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
-  authMethod: 'oauth',
   repoConfig: {
     owner: '',
     repo: '',
@@ -9,7 +8,6 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
     rootFolder: '',
   },
   autoSync: false,
-  syncOnlyAccepted: true,
   duplicateDetection: true,
   generateProblemReadme: true,
   updateRootReadme: true,
@@ -19,6 +17,23 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   ownerOnlyMode: false,
 };
 
+/**
+ * Client ID of the GitHub OAuth app used for sign-in (GitHub Device Flow).
+ * A client ID is public, not a secret. Each self-hoster creates their own OAuth app
+ * and sets VITE_GITHUB_CLIENT_ID in .env before building; the build fails without it.
+ */
+// Written as a plain `import.meta.env.X` access so Vite can inline it at build time.
+export const GITHUB_CLIENT_ID: string = (import.meta.env.VITE_GITHUB_CLIENT_ID || '').trim();
+
+/** "repo" lets Leet-Vault write to private repositories too. */
+export const GITHUB_OAUTH_SCOPE = 'repo';
+
+/** Upper bound on accepted source size (LeetCode itself caps submissions far below this). */
+export const MAX_CODE_LENGTH = 512 * 1024;
+
+/** How long a successful write-access verification is trusted before re-checking. */
+export const VERIFICATION_TTL_MS = 10 * 60 * 1000;
+
 export const STORAGE_KEYS = {
   SETTINGS: 'lc_gh_settings',
   GITHUB_USER: 'lc_gh_user',
@@ -27,22 +42,19 @@ export const STORAGE_KEYS = {
 } as const;
 
 export const MESSAGES = {
-  // LeetCode -> Background
-  SUBMISSION_DETECTED: 'LC_SUBMISSION_DETECTED',
+  // LeetCode content script -> Background
   GET_DIRECTORY_STATE: 'LC_GET_DIRECTORY_STATE',
-  CHECK_DUPLICATE_CODE: 'LC_CHECK_DUPLICATE_CODE',
   SYNC_SOLUTION: 'LC_SYNC_SOLUTION',
-  
-  // Background -> LeetCode Content
-  SHOW_SAVE_POPUP: 'LC_SHOW_SAVE_POPUP',
 
-  // Popup/Options -> Background
+  // Shared (content script + extension pages)
   OPEN_OPTIONS_PAGE: 'LC_OPEN_OPTIONS_PAGE',
   GET_STATUS: 'LC_GET_STATUS',
-  GET_SETTINGS: 'LC_GET_SETTINGS',
+
+  // Extension pages only (popup / options) -> Background
   SAVE_SETTINGS: 'LC_SAVE_SETTINGS',
-  START_OAUTH_FLOW: 'LC_START_OAUTH_FLOW',
-  VALIDATE_GITHUB_TOKEN: 'LC_VALIDATE_GITHUB_TOKEN',
+  START_DEVICE_FLOW: 'LC_START_DEVICE_FLOW',
+  POLL_DEVICE_FLOW: 'LC_POLL_DEVICE_FLOW',
+  CANCEL_DEVICE_FLOW: 'LC_CANCEL_DEVICE_FLOW',
   FETCH_REPOSITORIES: 'LC_FETCH_REPOSITORIES',
   FETCH_BRANCHES: 'LC_FETCH_BRANCHES',
   VERIFY_AND_LINK_REPOSITORY: 'LC_VERIFY_AND_LINK_REPOSITORY',
@@ -52,11 +64,10 @@ export const MESSAGES = {
   CLEAR_QUEUE_ITEM: 'LC_CLEAR_QUEUE_ITEM',
 } as const;
 
-export const MONACO_BRIDGE_CONSTANTS = {
-  REQUEST_EVENT: 'LEET_VAULT_GET_SOURCE_REQUEST',
-  RESPONSE_EVENT: 'LEET_VAULT_GET_SOURCE_RESPONSE',
-  CHANNEL_PAGE_BRIDGE: 'LEET_VAULT_PAGE_BRIDGE',
-  CHANNEL_CONTENT_SCRIPT: 'LEET_VAULT_CONTENT_SCRIPT',
-  SYNC_DOM_ID: '__leet_vault_monaco_bridge_source__',
-} as const;
-
+/** Messages a LeetCode content script is allowed to send to the background worker. */
+export const CONTENT_SCRIPT_MESSAGES: ReadonlySet<string> = new Set([
+  MESSAGES.GET_DIRECTORY_STATE,
+  MESSAGES.SYNC_SOLUTION,
+  MESSAGES.OPEN_OPTIONS_PAGE,
+  MESSAGES.GET_STATUS,
+]);

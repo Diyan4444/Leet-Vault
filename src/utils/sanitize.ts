@@ -1,5 +1,3 @@
-import { resolveLanguage } from '../leetcode/language-map';
-
 /**
  * Sanitizes user-entered solution name into a GitHub-safe filename base.
  *
@@ -43,17 +41,6 @@ export function sanitizeSolutionName(name: string): string {
 }
 
 /**
- * Builds the full filename with extension.
- * e.g., sanitizeSolutionName("Heap Sort") + ".cpp" -> "heap-sort.cpp"
- */
-export function buildSolutionFilename(solutionName: string, languageInput: string): string {
-  const sanitized = sanitizeSolutionName(solutionName);
-  const langConfig = resolveLanguage(languageInput);
-  const baseName = sanitized || 'solution';
-  return `${baseName}${langConfig.extension}`;
-}
-
-/**
  * Formats a LeetCode problem folder name deterministically.
  * Example:
  * Problem ID: 912, Title: "Sort an Array"
@@ -64,10 +51,12 @@ export function buildSolutionFilename(solutionName: string, languageInput: strin
  * - Slug in lowercase-kebab
  */
 export function formatProblemFolderName(problemFrontendId: string | number, problemSlug: string): string {
-  const numericId = parseInt(String(problemFrontendId).trim(), 10);
-  const paddedId = isNaN(numericId)
-    ? String(problemFrontendId).padStart(4, '0')
-    : String(numericId).padStart(4, '0');
+  const rawId = String(problemFrontendId).trim();
+  const paddedId = /^\d+$/.test(rawId)
+    ? String(parseInt(rawId, 10)).padStart(4, '0')
+    : // Non-numeric IDs (e.g. "LCP 01") are reduced to safe characters so they can never
+      // introduce path separators or traversal into the folder name.
+      rawId.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').padStart(4, '0') || '0000';
 
   const cleanSlug = problemSlug
     .toLowerCase()
@@ -75,7 +64,7 @@ export function formatProblemFolderName(problemFrontendId: string | number, prob
     .replace(/-+/g, '-')
     .replace(/^-+|-+$/g, '');
 
-  return `${paddedId}-${cleanSlug}`;
+  return cleanSlug ? `${paddedId}-${cleanSlug}` : paddedId;
 }
 
 /**

@@ -3,690 +3,430 @@ import {
   SyncResult,
   ProblemDirectoryState,
   ExistingSolutionFile,
-  LeetCodeProblem,
+  ExtensionSettings,
+  GitHubUser,
 } from '../shared/types';
 import { StorageService } from '../shared/storage';
+import { VERIFICATION_TTL_MS } from '../shared/constants';
 import { GitHubContentsService } from '../github/contents';
 import { GitHubRepositoriesService } from '../github/repositories';
-import { GitHubContentItem } from '../github/types';
+import { GitDataService, BranchMovedError, TreeFileChange } from '../github/git-data';
+import { GitHubApiError, GitHubContentItem } from '../github/types';
 import { resolveLanguage } from '../leetcode/language-map';
 import { FilenameManager } from './filename-manager';
 import { DuplicateDetector } from './duplicate-detector';
-import { ReadmeGenerator, SolutionRowData } from './readme-generator';
+import { ReadmeGenerator } from './readme-generator';
 import { formatProblemFolderName, sanitizeRootFolder } from '../utils/sanitize';
-import { STORAGE_KEYS } from '../shared/constants';
-import { PerformanceProfiler } from '../utils/profiler';
-import { computeCodeHash } from '../utils/hashing';
+
+const MAX_COMMIT_ATTEMPTS = 3;
+const MAX_AUTO_RETRIES = 5;
+
+interface SyncContext {
+  settings: ExtensionSettings;
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+}
+
+function isReadme(name: string): boolean {
+  return name.toLowerCase() === 'readme.md';
+}
+
+function isCodeFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return !lower.endsWith('.md') && !lower.startsWith('.');
+}
+
+function failure(error: string, extra: Partial<SyncResult> = {}): SyncResult {
+  return { success: false, fileName: '', filePath: '', error, ...extra };
+}
+
+/** Serializes queue processing (alarm-driven and manual) inside the worker. */
+let queueChain: Promise<unknown> = Promise.resolve();
+function serializeQueue<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queueChain.then(fn, fn);
+  queueChain = run.catch(() => undefined);
+  return run;
+}
 
 export class SyncManager {
-  /**
-   * Discovers existing files and state for a problem in the user's GitHub repository.
-   */
-  static async getProblemDirectoryState(
-    problemId: string,
-    problemSlug: string
-  ): Promise<ProblemDirectoryState> {
-    const settings = await StorageService.getSettings();
-    const token = settings.githubToken;
-    const { owner, repo, branch, rootFolder } = settings.repoConfig;
-
+  static folderFor(rootFolder: string, problemId: string, problemSlug: string): { folderName: string; folderPath: string } {
     const sanitizedRoot = sanitizeRootFolder(rootFolder);
     const folderName = formatProblemFolderName(problemId, problemSlug);
-    const folderPath = sanitizedRoot ? `${sanitizedRoot}/${folderName}` : folderName;
+    return { folderName, folderPath: sanitizedRoot ? `${sanitizedRoot}/${folderName}` : folderName };
+  }
 
-    if (!token || !owner || !repo) {
-      return {
-        folderName,
-        folderPath,
-        files: [],
-        readmeExists: false,
-      };
-    }
-
-    try {
-      const contents = await GitHubContentsService.getContents(
-        token,
-        owner,
-        repo,
-        folderPath,
-        branch
-      );
-
-      const items: GitHubContentItem[] = Array.isArray(contents) ? contents : [];
-      const files: ExistingSolutionFile[] = items.map((item: GitHubContentItem) => ({
+  /** Lists files in a repository folder at `ref`. A missing folder is an empty list. */
+  static async listFolder(
+    token: string,
+    owner: string,
+    repo: string,
+    folderPath: string,
+    ref: string
+  ): Promise<ExistingSolutionFile[]> {
+    const contents = await GitHubContentsService.getContents(token, owner, repo, folderPath, ref);
+    const items: GitHubContentItem[] = Array.isArray(contents) ? contents : [];
+    return items
+      .filter((item) => item.type === 'file')
+      .map((item) => ({
         name: item.name,
         path: item.path,
         sha: item.sha,
         size: item.size,
         downloadUrl: item.download_url || undefined,
       }));
-
-      const readme = files.find((f) => f.name.toLowerCase() === 'readme.md');
-
-      return {
-        folderName,
-        folderPath,
-        files,
-        readmeExists: !!readme,
-        readmeSha: readme ? readme.sha : undefined,
-      };
-    } catch (err: unknown) {
-      // 404 means the folder does not exist yet (clean new problem)
-      return {
-        folderName,
-        folderPath,
-        files: [],
-        readmeExists: false,
-      };
-    }
   }
 
   /**
-   * Main sync workflow:
-   * 1. Check directory state
-   * 2. Verify duplicate code (unless forced)
-   * 3. Resolve target filename (custom name or solution-N)
-   * 4. Check filename collisions
-   * 5. Upload/commit solution file to GitHub
-   * 6. Generate/update problem README.md
-   * 7. Maintain repository root README.md
-   * 8. Save to sync history
+   * Read-only preview of a problem folder (used by the save modal to suggest the
+   * next default name). The actual save always re-reads the live branch.
    */
-  static async syncSolution(
-    request: SyncRequest,
-    options?: { isRetry?: boolean }
-  ): Promise<SyncResult> {
+  static async getProblemDirectoryState(problemId: string, problemSlug: string): Promise<ProblemDirectoryState> {
+    const settings = await StorageService.getSettings();
+    const token = settings.githubToken;
+    const { owner, repo, branch, rootFolder } = settings.repoConfig;
+    const { folderName, folderPath } = this.folderFor(rootFolder, problemId, problemSlug);
+    const empty: ProblemDirectoryState = { folderName, folderPath, files: [], readmeExists: false };
+
+    if (!token || !owner || !repo) return empty;
+
+    try {
+      const files = await this.listFolder(token, owner, repo, folderPath, branch || 'main');
+      const readme = files.find((f) => isReadme(f.name));
+      return { folderName, folderPath, files, readmeExists: !!readme, readmeSha: readme?.sha };
+    } catch (err) {
+      console.warn('[Leet-Vault] Could not list problem folder:', (err as Error).message);
+      return empty;
+    }
+  }
+
+  /** Re-verifies write access when the cached verification is missing or older than the TTL. */
+  private static async ensureWriteAccess(settings: ExtensionSettings, user: GitHubUser | null): Promise<string | null> {
+    const cfg = settings.repoConfig;
+    const fresh = !!cfg.verified && !!cfg.verifiedAt && Date.now() - cfg.verifiedAt < VERIFICATION_TTL_MS;
+    if (fresh) return null;
+
+    const check = await GitHubRepositoriesService.verifyRepoWriteAccess(settings.githubToken || '', cfg.owner, cfg.repo, {
+      ownerOnly: settings.ownerOnlyMode,
+      currentUsername: user?.login,
+    });
+
+    await StorageService.saveSettings({
+      repoConfig: { ...cfg, verified: check.hasWriteAccess, verifiedAt: check.hasWriteAccess ? Date.now() : undefined },
+    });
+    return check.hasWriteAccess ? null : check.error || 'Repository access denied. Write permission required.';
+  }
+
+  /**
+   * Saves a solution as ONE atomic commit containing the solution file and
+   * (optionally) the problem README and root README.
+   */
+  static async syncSolution(request: SyncRequest, options?: { isRetry?: boolean }): Promise<SyncResult> {
     const settings = await StorageService.getSettings();
     const user = await StorageService.getGitHubUser();
     const token = settings.githubToken;
-    const { owner, repo, branch, rootFolder } = settings.repoConfig;
+    const { owner, repo } = settings.repoConfig;
 
     if (!token || !owner || !repo) {
-      return {
-        success: false,
-        fileName: '',
-        filePath: '',
-        error: 'GitHub repository or authentication is not configured in Settings.',
-      };
+      return failure('GitHub repository or authentication is not configured in Settings.');
     }
 
-    PerformanceProfiler.mark('t5_authRetrieved');
+    const ctx: SyncContext = { settings, token, owner, repo, branch: settings.repoConfig.branch || 'main' };
+    const isRetry = !!options?.isRetry;
 
-    // Security check 1 & 2: Intelligent Cached Repository & Branch Verification
-    // Valid for 10 minutes if already verified and repository parameters haven't changed.
-    const isVerificationValid =
-      !!settings.repoConfig.verified &&
-      !!settings.repoConfig.verifiedAt &&
-      Date.now() - settings.repoConfig.verifiedAt < 10 * 60 * 1000 &&
-      settings.repoConfig.owner.toLowerCase() === owner.toLowerCase() &&
-      settings.repoConfig.repo.toLowerCase() === repo.toLowerCase();
+    try {
+      const accessError = await this.ensureWriteAccess(settings, user);
+      if (accessError) return failure(accessError);
 
-    if (!isVerificationValid) {
-      const writeCheck = await GitHubRepositoriesService.verifyRepoWriteAccess(
-        token,
-        owner,
-        repo,
-        {
-          ownerOnly: settings.ownerOnlyMode,
-          currentUsername: user?.login,
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await this.attemptSync(ctx, request, isRetry);
+        } catch (err) {
+          if (err instanceof BranchMovedError && attempt < MAX_COMMIT_ATTEMPTS) continue;
+          throw err;
         }
-      );
-
-      if (!writeCheck.hasWriteAccess) {
-        // Invalidate stored verification
-        await StorageService.saveSettings({
-          repoConfig: {
-            ...settings.repoConfig,
-            verified: false,
-          },
-        });
-        return {
-          success: false,
-          fileName: '',
-          filePath: '',
-          error: writeCheck.error || 'Repository access denied. Write permission required.',
-        };
       }
-
-      // Update cached verification timestamp
-      await StorageService.saveSettings({
-        repoConfig: {
-          ...settings.repoConfig,
-          verified: true,
-          verifiedAt: Date.now(),
-        },
-      });
+    } catch (err) {
+      return this.handleSyncError(err, ctx, request, isRetry);
     }
+  }
 
-    PerformanceProfiler.mark('t6_repoVerified');
-
-    // Security check 2: Verify target branch
-    const targetBranch = branch || 'main';
-    if (!isVerificationValid || settings.repoConfig.branch !== targetBranch) {
-      const branchCheck = await GitHubRepositoriesService.getBranch(token, owner, repo, targetBranch);
-      if (!branchCheck) {
-        return {
-          success: false,
-          fileName: '',
-          filePath: '',
-          error: `Selected branch "${targetBranch}" does not exist in repository ${owner}/${repo}. Please select an existing branch.`,
-        };
-      }
-    }
-
-    PerformanceProfiler.mark('t7_branchVerified');
-
+  private static async attemptSync(ctx: SyncContext, request: SyncRequest, isRetry: boolean): Promise<SyncResult> {
+    const { settings, token, owner, repo, branch } = ctx;
     const { submission, customSolutionName, overwriteSha, forceSaveAnyway } = request;
-    const { problem, code, language, runtime, memory } = submission;
+    const { problem, code, language } = submission;
 
-    // Reuse directory state from pre-modal scan if available to eliminate redundant GET request
-    const dirState = request.cachedDirState || (await this.getProblemDirectoryState(problem.id, problem.slug));
-    PerformanceProfiler.mark('t8_dirStateRetrieved');
+    let head: string | null;
+    try {
+      head = await GitDataService.getBranchHead(token, owner, repo, branch);
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.status === 404) {
+        return failure(`Branch "${branch}" does not exist in ${owner}/${repo}. Choose an existing branch in Settings.`);
+      }
+      throw err;
+    }
 
-    const langConfig = resolveLanguage(language);
+    const { folderPath } = this.folderFor(settings.repoConfig.rootFolder, problem.id, problem.slug);
+    const files = head ? await this.listFolder(token, owner, repo, folderPath, head) : [];
 
-    // 1. Check for Duplicate Code if enabled and not explicitly bypassed
-    if (settings.duplicateDetection && !forceSaveAnyway && !overwriteSha) {
-      const dupCheck = await DuplicateDetector.checkDuplicateCode(
-        code,
-        dirState.files,
-        token,
-        owner,
-        repo,
-        targetBranch
-      );
-
-      if (dupCheck.isDuplicate && dupCheck.matchingFileName) {
+    // Duplicate code. Always checked on retries: if an earlier attempt actually landed,
+    // the retry must not create a second copy.
+    if ((settings.duplicateDetection || isRetry) && !forceSaveAnyway && !overwriteSha && head) {
+      const dup = await DuplicateDetector.checkDuplicateCode(code, files, token, owner, repo, head);
+      if (dup.isDuplicate && dup.matchingFileName) {
+        const filePath = `${folderPath}/${dup.matchingFileName}`;
+        if (isRetry) {
+          return {
+            success: true,
+            alreadySynced: true,
+            fileName: dup.matchingFileName,
+            filePath,
+            githubUrl: this.blobUrl(owner, repo, branch, filePath),
+          };
+        }
         return {
           success: false,
-          fileName: dupCheck.matchingFileName,
-          filePath: `${dirState.folderPath}/${dupCheck.matchingFileName}`,
+          fileName: dup.matchingFileName,
+          filePath,
           conflictType: 'DUPLICATE_CODE',
-          existingSolutionName: dupCheck.matchingFileName,
-          error: `This solution already exists as "${dupCheck.matchingFileName}".`,
+          existingSolutionName: dup.matchingFileName,
+          existingSha: dup.matchingFile?.sha,
+          error: `This solution already exists as "${dup.matchingFileName}".`,
         };
       }
     }
 
-    PerformanceProfiler.mark('t9_duplicateCheckDone');
+    const { fileName, solutionName } = FilenameManager.resolveTargetFilename(customSolutionName, files, language);
+    const filePath = `${folderPath}/${fileName}`;
+    const existingFile = FilenameManager.findConflictingFile(fileName, files);
 
-    // 2. Resolve Target Filename
-    const { fileName, solutionName } = FilenameManager.resolveTargetFilename(
-      customSolutionName,
-      dirState.files,
-      language
-    );
-
-    const fullFilePath = `${dirState.folderPath}/${fileName}`;
-
-    // 3. Filename collision check
-    const existingFile = FilenameManager.findConflictingFile(fileName, dirState.files);
-    if (existingFile && !overwriteSha) {
+    if (existingFile && existingFile.sha !== overwriteSha) {
       return {
         success: false,
         fileName,
-        filePath: fullFilePath,
+        filePath,
         conflictType: 'DUPLICATE_NAME',
         existingSolutionName: existingFile.name,
-        error: `A solution file named "${fileName}" already exists on GitHub.`,
+        existingSha: existingFile.sha,
+        error: overwriteSha
+          ? `"${fileName}" changed on GitHub since you chose to replace it. Review and try again.`
+          : `A solution file named "${fileName}" already exists on GitHub.`,
       };
     }
 
-    // 4. Generate Commit Message
-    const actionVerb = (existingFile || overwriteSha) ? 'Update' : 'Add';
-    const commitMessage = `${actionVerb} ${solutionName} solution for ${problem.title}`;
+    const changes: TreeFileChange[] = [{ path: filePath, content: code }];
+    const readmeWarnings: string[] = [];
+    const folderFileNames = files.map((f) => f.name);
 
-    try {
-      // 5. Commit Solution File
-      PerformanceProfiler.mark('t10_solutionUploadStart');
-      const uploadLines = code ? code.split('\n').length : 0;
-      const uploadHash = computeCodeHash(code);
-      console.log(
-        `[Leet-Vault Pipeline Diagnostics] GitHub upload content length: ${code.length}, GitHub upload line count: ${uploadLines}, source hash: ${uploadHash}`
-      );
-      const targetSha = overwriteSha || (existingFile ? existingFile.sha : undefined);
-      const commitRes = await GitHubContentsService.putFile(
-        token,
-        owner,
-        repo,
-        fullFilePath,
-        code,
-        commitMessage,
-        targetBranch,
-        targetSha
-      );
-      PerformanceProfiler.mark('t11_solutionUploadDone');
-
-      const githubFileUrl = `https://github.com/${owner}/${repo}/blob/${targetBranch}/${fullFilePath}`;
-
-      // 6. Update Problem README if setting is enabled
-      let solutionCount = dirState.files.filter((f) => f.name.toLowerCase() !== 'readme.md').length;
-      if (!existingFile && !overwriteSha) {
-        solutionCount += 1;
-      }
-      if (solutionCount < 1) solutionCount = 1;
-
-      // 6. Update Problem & Root READMEs in parallel for maximum speed
-      let problemReadmeUpdated: boolean | undefined = undefined;
-      let rootReadmeUpdated: boolean | undefined = undefined;
-      const readmeWarnings: string[] = [];
-
-      const readmeTasks: Promise<void>[] = [];
-      if (settings.generateProblemReadme) {
-        readmeTasks.push(
-          this.syncProblemReadme(
-            token,
-            owner,
-            repo,
-            targetBranch,
-            dirState,
-            request,
-            fileName,
-            solutionName,
-            {
-              includeRuntime: settings.includeRuntimeInReadme,
-              includeMemory: settings.includeMemoryInReadme,
-            }
-          )
-            .then(() => {
-              problemReadmeUpdated = true;
-            })
-            .catch((err) => {
-              problemReadmeUpdated = false;
-              readmeWarnings.push(`Problem README update failed: ${(err as Error).message || err}`);
-            })
-        );
-      }
-
-      if (settings.updateRootReadme) {
-        readmeTasks.push(
-          this.syncRootReadme(
-            token,
-            owner,
-            repo,
-            targetBranch,
-            problem,
-            dirState.folderName,
-            solutionCount
-          )
-            .then(() => {
-              rootReadmeUpdated = true;
-            })
-            .catch((err) => {
-              rootReadmeUpdated = false;
-              readmeWarnings.push(`Root README update failed: ${(err as Error).message || err}`);
-            })
-        );
-      }
-
-      if (readmeTasks.length > 0) {
-        await Promise.all(readmeTasks);
-      }
-
-      PerformanceProfiler.mark('t12_problemReadmeDone');
-      PerformanceProfiler.mark('t13_rootReadmeDone');
-
-      // 8. Record to Sync History
-      await StorageService.addSyncHistory({
-        id: `${Date.now()}-${problem.id}`,
-        problemId: problem.id,
-        problemTitle: problem.title,
-        solutionName,
-        fileName,
-        language: langConfig.name,
-        runtime,
-        memory,
-        githubUrl: githubFileUrl,
-        timestamp: Date.now(),
-      });
-
-      PerformanceProfiler.mark('t14_historySaved');
-
-      return {
-        success: true,
-        fileName,
-        filePath: fullFilePath,
-        commitSha: commitRes.commit.sha,
-        githubUrl: githubFileUrl,
-        problemReadmeUpdated,
-        rootReadmeUpdated,
-        warning: readmeWarnings.length > 0 ? readmeWarnings.join('; ') : undefined,
-      };
-    } catch (err: unknown) {
-      console.error('GitHub file upload error:', err);
-      const errMsg = (err as Error).message || 'Failed to push solution to GitHub';
-
-      // Security check: if permission error occurs on write, invalidate verification cache
-      if (errMsg.includes('401') || errMsg.includes('403') || errMsg.includes('permission')) {
-        await StorageService.saveSettings({
-          repoConfig: {
-            ...settings.repoConfig,
-            verified: false,
+    if (settings.generateProblemReadme) {
+      try {
+        const readmePath = `${folderPath}/README.md`;
+        const existing = head ? await GitHubContentsService.getFileContent(token, owner, repo, readmePath, head) : null;
+        const rows = ReadmeGenerator.buildSolutionRows(
+          folderFileNames,
+          ReadmeGenerator.parseProblemReadmeRows(existing?.content),
+          {
+            filename: fileName,
+            name: solutionName,
+            language: resolveLanguage(language).name,
+            runtime: submission.runtime,
+            memory: submission.memory,
           },
-        });
-      }
-
-      // Check if error is a temporary network or GitHub server/rate-limit error
-      const isTemporary =
-        errMsg.includes('Failed to fetch') ||
-        errMsg.includes('NetworkError') ||
-        errMsg.includes('network') ||
-        errMsg.includes('500') ||
-        errMsg.includes('502') ||
-        errMsg.includes('503') ||
-        errMsg.includes('504') ||
-        errMsg.includes('429') ||
-        errMsg.includes('rate limit');
-
-      if (isTemporary) {
-        if (!options?.isRetry) {
-          // Enqueue into pending queue for retry
-          await StorageService.enqueuePendingItem({
-            id: `queue_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            createdAt: Date.now(),
-            request,
-            error: errMsg,
-            retryCount: 0,
-            repositoryOwner: owner,
-            repositoryName: repo,
-            branch: targetBranch,
-            lastAttemptAt: Date.now(),
-          });
-        }
-
-        return {
-          success: false,
-          fileName,
-          filePath: fullFilePath,
-          conflictType: 'GITHUB_ERROR',
-          queuedForRetry: true,
-          error: options?.isRetry
-            ? `Retry failed: ${errMsg}`
-            : `Temporary GitHub error: ${errMsg}. Solution has been safely saved to Pending Queue.`,
-        };
-      }
-
-      return {
-        success: false,
-        fileName,
-        filePath: fullFilePath,
-        conflictType: 'GITHUB_ERROR',
-        error: errMsg,
-      };
-    }
-  }
-
-  /**
-   * Helper to generate/update problem README
-   */
-  private static async syncProblemReadme(
-    token: string,
-    owner: string,
-    repo: string,
-    branch: string,
-    dirState: ProblemDirectoryState,
-    request: SyncRequest,
-    currentFileName: string,
-    currentSolutionName: string,
-    options?: { includeRuntime?: boolean; includeMemory?: boolean }
-  ): Promise<void> {
-    try {
-      const readmePath = `${dirState.folderPath}/README.md`;
-      const existingSolutions: SolutionRowData[] = [];
-
-      // Collect existing non-readme files
-      for (let i = 0; i < dirState.files.length; i++) {
-        const f = dirState.files[i];
-        if (f.name.toLowerCase() === 'readme.md') continue;
-        if (f.name.toLowerCase() === currentFileName.toLowerCase()) continue;
-
-        existingSolutions.push({
-          number: i + 1,
-          name: f.name.replace(/\.[^/.]+$/, '').replace(/-/g, ' '),
-          filename: f.name,
-          language: resolveLanguage(f.name.split('.').pop() || '').name,
-        });
-      }
-
-      // Append current solution
-      existingSolutions.push({
-        number: existingSolutions.length + 1,
-        name: currentSolutionName,
-        filename: currentFileName,
-        language: resolveLanguage(request.submission.language).name,
-        runtime: request.submission.runtime,
-        memory: request.submission.memory,
-      });
-
-      // Retrieve existing README content to preserve manual notes and SHA
-      let currentSha = dirState.readmeSha;
-      let existingContent: string | undefined = undefined;
-
-      if (dirState.readmeExists || currentSha) {
-        const curFile = await GitHubContentsService.getFileContent(
-          token,
-          owner,
-          repo,
-          readmePath,
-          branch
+          (name) => resolveLanguage(name.split('.').pop() || '').name
         );
-        if (curFile) {
-          currentSha = curFile.sha;
-          existingContent = curFile.content;
+        const readme = ReadmeGenerator.generateProblemReadme(problem, rows, {
+          includeRuntime: settings.includeRuntimeInReadme,
+          includeMemory: settings.includeMemoryInReadme,
+          existingContent: existing?.content,
+        });
+        if (!existing || existing.content.trim() !== readme.trim()) {
+          changes.push({ path: readmePath, content: readme });
         }
+      } catch (err) {
+        readmeWarnings.push(`Problem README not updated: ${(err as Error).message}`);
       }
-
-      const readmeMd = ReadmeGenerator.generateProblemReadme(
-        request.submission.problem,
-        existingSolutions,
-        {
-          includeRuntime: options?.includeRuntime,
-          includeMemory: options?.includeMemory,
-          existingContent,
-        }
-      );
-
-      // Skip write if problem README content is completely unchanged
-      if (existingContent && existingContent.trim() === readmeMd.trim()) {
-        return;
-      }
-
-      await GitHubContentsService.putFile(
-        token,
-        owner,
-        repo,
-        readmePath,
-        readmeMd,
-        `Update README for ${request.submission.problem.title}`,
-        branch,
-        currentSha
-      );
-    } catch (readmeErr) {
-      console.warn('Failed to update problem README (non-fatal):', readmeErr);
-      throw readmeErr;
     }
+
+    if (settings.updateRootReadme) {
+      try {
+        const existing = head ? await GitHubContentsService.getFileContent(token, owner, repo, 'README.md', head) : null;
+        const content = existing?.content || '';
+        const entries = ReadmeGenerator.parseRootReadmeRows(content);
+        const previous = entries.get(problem.id);
+        const codeFiles = new Set(folderFileNames.filter(isCodeFile).map((n) => n.toLowerCase()));
+        codeFiles.add(fileName.toLowerCase());
+        entries.set(problem.id, {
+          id: problem.id,
+          title: problem.title,
+          folder: folderPath,
+          difficulty: problem.difficulty || previous?.difficulty,
+          count: codeFiles.size,
+        });
+        const updated = ReadmeGenerator.updateRootReadmeContent(content, Array.from(entries.values()));
+        if (updated.trim() !== content.trim()) {
+          changes.push({ path: 'README.md', content: updated });
+        }
+      } catch (err) {
+        readmeWarnings.push(`Root README not updated: ${(err as Error).message}`);
+      }
+    }
+
+    const verb = existingFile ? 'Update' : 'Add';
+    const message = `${verb} ${solutionName} solution for ${problem.id}. ${problem.title}`;
+
+    let commitSha: string;
+    if (head) {
+      commitSha = await GitDataService.commitFiles(token, owner, repo, branch, head, changes, message);
+    } else {
+      // Empty repository: the Git Data API is unavailable until a first commit exists,
+      // so create the solution through the Contents API, then add READMEs atomically.
+      const first = await GitHubContentsService.putFile(token, owner, repo, filePath, code, message, branch);
+      commitSha = first.commit.sha;
+      const rest = changes.slice(1);
+      if (rest.length > 0) {
+        try {
+          const newHead = await GitDataService.getBranchHead(token, owner, repo, branch);
+          if (newHead) {
+            commitSha = await GitDataService.commitFiles(token, owner, repo, branch, newHead, rest, `Update READMEs for ${problem.title}`);
+          }
+        } catch (err) {
+          readmeWarnings.push(`READMEs not updated: ${(err as Error).message}`);
+        }
+      }
+    }
+
+    const githubUrl = this.blobUrl(owner, repo, branch, filePath);
+    await StorageService.addSyncHistory({
+      id: submission.submissionId ? `sub-${submission.submissionId}` : `${Date.now()}-${problem.id}`,
+      problemId: problem.id,
+      problemTitle: problem.title,
+      solutionName,
+      fileName,
+      language: resolveLanguage(language).name,
+      runtime: submission.runtime,
+      memory: submission.memory,
+      githubUrl,
+      timestamp: Date.now(),
+    });
+
+    const changedPaths = new Set(changes.map((c) => c.path));
+    return {
+      success: true,
+      fileName,
+      filePath,
+      commitSha,
+      githubUrl,
+      problemReadmeUpdated: settings.generateProblemReadme ? changedPaths.has(`${folderPath}/README.md`) : undefined,
+      rootReadmeUpdated: settings.updateRootReadme ? changedPaths.has('README.md') : undefined,
+      warning: readmeWarnings.length ? readmeWarnings.join('; ') : undefined,
+    };
   }
 
-  /**
-   * Helper to maintain repository root README.md
-   */
-  private static async syncRootReadme(
-    token: string,
-    owner: string,
-    repo: string,
-    branch: string,
-    problem: LeetCodeProblem,
-    problemFolder: string,
-    solutionCount: number
-  ): Promise<void> {
-    try {
-      const rootReadmeFile = await GitHubContentsService.getFileContent(
-        token,
-        owner,
-        repo,
-        'README.md',
-        branch
-      );
+  private static blobUrl(owner: string, repo: string, branch: string, path: string): string {
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    return `https://github.com/${owner}/${repo}/blob/${encodeURIComponent(branch)}/${encoded}`;
+  }
 
-      const existingContent = rootReadmeFile?.content || '';
-      const rootSha = rootReadmeFile?.sha;
+  private static async handleSyncError(
+    err: unknown,
+    ctx: SyncContext,
+    request: SyncRequest,
+    isRetry: boolean
+  ): Promise<SyncResult> {
+    const message = (err as Error)?.message || 'Failed to push solution to GitHub';
+    console.error('[Leet-Vault] Sync failed:', message);
 
-      // Parse existing problem entries from table to prevent duplicates
-      const problemMap = new Map<string, { id: string; title: string; folder: string; difficulty?: string; count: number }>();
+    if (err instanceof GitHubApiError && err.isAuthError) {
+      await StorageService.saveSettings({
+        repoConfig: { ...ctx.settings.repoConfig, verified: false, verifiedAt: undefined },
+      });
+      return failure(`GitHub rejected the request (${err.status}): ${message}. Reconnect or re-verify the repository.`, {
+        conflictType: 'GITHUB_ERROR',
+      });
+    }
 
-      const rowRegex = /\|\s*(\d+)\s*\|\s*\[([^\]]+)\]\(\.\/([^)]+)\)\s*\|\s*([^|]*)\s*\|\s*(\d+)\s*\|/g;
-      let match: RegExpExecArray | null;
-      while ((match = rowRegex.exec(existingContent)) !== null) {
-        problemMap.set(match[1], {
-          id: match[1],
-          title: match[2].trim(),
-          folder: match[3].trim(),
-          difficulty: match[4].trim(),
-          count: parseInt(match[5], 10) || 1,
+    const retryable = (err instanceof GitHubApiError && err.retryable) || err instanceof BranchMovedError;
+    if (retryable) {
+      if (!isRetry) {
+        await StorageService.enqueuePendingItem({
+          id: `queue_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          createdAt: Date.now(),
+          request,
+          error: message,
+          retryCount: 0,
+          repositoryOwner: ctx.owner,
+          repositoryName: ctx.repo,
+          branch: ctx.branch,
+          lastAttemptAt: Date.now(),
         });
       }
-
-      // Add or update current problem in map
-      problemMap.set(problem.id, {
-        id: problem.id,
-        title: problem.title,
-        folder: problemFolder,
-        difficulty: problem.difficulty || 'Medium',
-        count: solutionCount,
-      });
-
-      const updatedList = Array.from(problemMap.values());
-      const newRootContent = ReadmeGenerator.updateRootReadmeContent(existingContent, updatedList);
-
-      // Skip write if root README table content is unchanged
-      if (newRootContent.trim() === existingContent.trim()) {
-        return;
-      }
-
-      await GitHubContentsService.putFile(
-        token,
-        owner,
-        repo,
-        'README.md',
-        newRootContent,
-        `Update root README for ${problem.title}`,
-        branch,
-        rootSha
+      return failure(
+        isRetry ? `Retry failed: ${message}` : `Temporary GitHub error: ${message}. The solution was saved to the pending queue.`,
+        { conflictType: 'GITHUB_ERROR', queuedForRetry: true }
       );
-    } catch (rootErr) {
-      console.warn('Failed to update root README (non-fatal):', rootErr);
-      throw rootErr;
     }
+
+    return failure(message, { conflictType: 'GITHUB_ERROR' });
   }
 
-  /**
-   * Retries syncing a specific queued pending item
-   */
-  static async retryPendingItem(id: string): Promise<SyncResult> {
-    const queue = await StorageService.getPendingQueue();
-    const item = queue.find((q) => q.id === id);
-    if (!item) {
-      return {
-        success: false,
-        fileName: '',
-        filePath: '',
-        error: 'Queued item not found.',
-      };
-    }
+  /** Manually retries one queued item. */
+  static retryPendingItem(id: string): Promise<SyncResult> {
+    return serializeQueue(() => this.retryOne(id));
+  }
+
+  private static async retryOne(id: string): Promise<SyncResult> {
+    const item = (await StorageService.getPendingQueue()).find((q) => q.id === id);
+    if (!item) return failure('Queued item not found.');
 
     const result = await this.syncSolution(item.request, { isRetry: true });
     if (result.success) {
       await StorageService.removePendingItem(id);
     } else {
-      const updatedQueue = queue.map((q) => {
-        if (q.id === id) {
-          return {
-            ...q,
-            retryCount: q.retryCount + 1,
-            error: result.error || 'Retry attempt failed',
-            lastAttemptAt: Date.now(),
-          };
-        }
-        return q;
+      await StorageService.updatePendingItem(id, {
+        retryCount: item.retryCount + 1,
+        error: result.error || 'Retry attempt failed',
+        lastAttemptAt: Date.now(),
       });
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        await chrome.storage.local.set({ [STORAGE_KEYS.PENDING_QUEUE]: updatedQueue });
-      }
     }
     return result;
   }
 
   /**
-   * Automatically processes queued pending items with exponential backoff and max retry limit.
-   * Can be triggered by background alarms or extension startup.
+   * Retries queued items with exponential backoff (60s * 2^n, capped at 1h) and a
+   * retry cap. Items are re-read and updated individually, so anything enqueued
+   * while this runs is never overwritten.
    */
-  static async processPendingQueueAutoRetry(maxRetries: number = 5): Promise<{
+  static processPendingQueueAutoRetry(maxRetries: number = MAX_AUTO_RETRIES): Promise<{
     processed: number;
     succeeded: number;
     failed: number;
     skipped: number;
   }> {
-    const queue = await StorageService.getPendingQueue();
-    if (queue.length === 0) {
-      return { processed: 0, succeeded: 0, failed: 0, skipped: 0 };
-    }
+    return serializeQueue(async () => {
+      const stats = { processed: 0, succeeded: 0, failed: 0, skipped: 0 };
+      const ids = (await StorageService.getPendingQueue()).map((q) => q.id);
 
-    let processed = 0;
-    let succeeded = 0;
-    let failed = 0;
-    let skipped = 0;
+      for (const id of ids) {
+        const item = (await StorageService.getPendingQueue()).find((q) => q.id === id);
+        if (!item) continue;
 
-    const updatedQueue = [...queue];
-
-    for (let i = 0; i < updatedQueue.length; i++) {
-      const item = updatedQueue[i];
-
-      // Dead-letter check: max retries reached
-      if (item.retryCount >= maxRetries) {
-        skipped++;
-        continue;
-      }
-
-      // Exponential backoff check: base delay 60s * 2^retryCount, capped at 1 hour
-      const backoffDelayMs = Math.min(60 * 1000 * Math.pow(2, item.retryCount), 60 * 60 * 1000);
-      const lastAttempt = item.lastAttemptAt || item.createdAt;
-      const now = Date.now();
-
-      if (now - lastAttempt < backoffDelayMs) {
-        // Not ready yet according to backoff policy
-        skipped++;
-        continue;
-      }
-
-      processed++;
-      try {
-        const result = await this.syncSolution(item.request, { isRetry: true });
-        if (result.success) {
-          succeeded++;
-          // Remove from persistent queue
-          await StorageService.removePendingItem(item.id);
-          // Remove from local list so it's not saved back
-          updatedQueue.splice(i, 1);
-          i--;
-        } else {
-          failed++;
-          item.retryCount += 1;
-          item.lastAttemptAt = Date.now();
-          item.error = result.error || 'Retry failed';
+        if (item.retryCount >= maxRetries) {
+          stats.skipped++;
+          continue;
         }
-      } catch (err: unknown) {
-        failed++;
-        item.retryCount += 1;
-        item.lastAttemptAt = Date.now();
-        item.error = (err as Error).message || 'Retry failed';
+        const backoff = Math.min(60_000 * Math.pow(2, item.retryCount), 3_600_000);
+        if (Date.now() - (item.lastAttemptAt || item.createdAt) < backoff) {
+          stats.skipped++;
+          continue;
+        }
+
+        stats.processed++;
+        const result = await this.retryOne(id);
+        if (result.success) stats.succeeded++;
+        else stats.failed++;
       }
-    }
-
-    // Persist any updated queue states
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      await chrome.storage.local.set({ [STORAGE_KEYS.PENDING_QUEUE]: updatedQueue });
-    }
-
-    return { processed, succeeded, failed, skipped };
+      return stats;
+    });
   }
 }

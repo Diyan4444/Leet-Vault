@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { GitHubRepositoriesService } from '../src/github/repositories';
-import { GitHubOAuthClient } from '../src/github/auth';
 import { SyncManager } from '../src/sync/sync-manager';
 import { StorageService } from '../src/shared/storage';
 import { SyncRequest } from '../src/shared/types';
@@ -206,24 +205,6 @@ describe('Authoritative Repository Write Access Verification', () => {
 
     const nonexistent = await GitHubRepositoriesService.getBranch('valid_token', 'testuser', 'my-repo', 'fake-branch');
     expect(nonexistent).toBeNull();
-  });
-});
-
-describe('GitHubOAuthClient broker URL validation and security', () => {
-  it('approves trusted https vercel.app and default broker endpoints', () => {
-    expect(GitHubOAuthClient.isValidBrokerUrl('https://leet-git-hub.vercel.app')).toBe(true);
-    expect(GitHubOAuthClient.isValidBrokerUrl('https://custom-broker.vercel.app')).toBe(true);
-  });
-
-  it('approves localhost and 127.0.0.1 for local development', () => {
-    expect(GitHubOAuthClient.isValidBrokerUrl('http://localhost:3000')).toBe(true);
-    expect(GitHubOAuthClient.isValidBrokerUrl('http://127.0.0.1:3000')).toBe(true);
-  });
-
-  it('rejects untrusted domains and insecure http schemes', () => {
-    expect(GitHubOAuthClient.isValidBrokerUrl('http://malicious-site.com')).toBe(false);
-    expect(GitHubOAuthClient.isValidBrokerUrl('https://evil-phishing.com')).toBe(false);
-    expect(GitHubOAuthClient.isValidBrokerUrl('')).toBe(false);
   });
 });
 

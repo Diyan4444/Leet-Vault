@@ -29,11 +29,13 @@ export class GitHubClient {
       // Handle Rate Limiting headers if available
       const remaining = response.headers.get('x-ratelimit-remaining');
       const resetTime = response.headers.get('x-ratelimit-reset');
-      if (response.status === 403 && remaining === '0') {
+      if ((response.status === 403 || response.status === 429) && (remaining === '0' || response.status === 429)) {
         const resetDate = resetTime ? new Date(parseInt(resetTime, 10) * 1000).toLocaleTimeString() : 'soon';
         throw new GitHubApiError(
-          403,
-          `GitHub API rate limit exceeded. Resets at ${resetDate}.`
+          response.status,
+          `GitHub API rate limit exceeded. Resets at ${resetDate}.`,
+          undefined,
+          true
         );
       }
 
@@ -46,7 +48,9 @@ export class GitHubClient {
         }
 
         const msg = errorData?.message || `GitHub API request failed with status ${response.status}`;
-        throw new GitHubApiError(response.status, msg, errorData);
+        // Secondary rate limits come back as a plain 403 with an explanatory message.
+        const secondaryRateLimit = response.status === 403 && /rate limit/i.test(msg);
+        throw new GitHubApiError(response.status, msg, errorData, secondaryRateLimit);
       }
 
       // If status 204 No Content

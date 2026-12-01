@@ -116,6 +116,30 @@ export const SUPPORTED_LANGUAGES: Record<string, LanguageConfig> = {
     extension: '.sql',
     aliases: ['mysql', 'sql', 'mssql', 'oraclesql', 'postgresql'],
   },
+  racket: {
+    id: 'racket',
+    name: 'Racket',
+    extension: '.rkt',
+    aliases: ['racket', 'rkt'],
+  },
+  erlang: {
+    id: 'erlang',
+    name: 'Erlang',
+    extension: '.erl',
+    aliases: ['erlang', 'erl'],
+  },
+  elixir: {
+    id: 'elixir',
+    name: 'Elixir',
+    extension: '.ex',
+    aliases: ['elixir', 'ex'],
+  },
+  pythondata: {
+    id: 'pythondata',
+    name: 'Pandas',
+    extension: '.py',
+    aliases: ['pythondata', 'pandas'],
+  },
   bash: {
     id: 'bash',
     name: 'Bash',

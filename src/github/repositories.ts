@@ -1,6 +1,6 @@
 import { GitHubClient } from './client';
 import { GitHubUser } from '../shared/types';
-import { GitHubRepoItem, GitHubBranchItem } from './types';
+import { GitHubRepoItem, GitHubBranchItem, GitHubApiError } from './types';
 
 export class GitHubAuthService {
   /**
@@ -96,6 +96,10 @@ export class GitHubRepositoriesService {
         repoItem,
       };
     } catch (err: any) {
+      // Network failures, rate limits and 5xx are not a verdict on access: let callers retry.
+      if (err instanceof GitHubApiError && err.retryable) {
+        throw err;
+      }
       if (err.status === 404) {
         return {
           hasWriteAccess: false,

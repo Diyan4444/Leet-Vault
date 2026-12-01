@@ -1,276 +1,125 @@
 /**
- * Leet-Vault Monaco Editor Page-World Bridge
- * Runs in the web page's MAIN execution world (world: "MAIN").
- * Directly accesses LeetCode's live Monaco Editor instance and text models.
- * Completely eliminates virtualized DOM scraping and truncated file uploads.
+ * Leet-Vault page bridge — runs in LeetCode's MAIN world at document_start.
+ *
+ * It observes (never modifies) LeetCode's own network traffic:
+ *   - the submit request, to capture the exact code and language LeetCode received;
+ *   - the judge "check" responses, to learn the authoritative verdict and metrics.
+ * Results are forwarded to the isolated content script via window.postMessage.
+ * It reads nothing from the editor or the DOM, and holds no extension privileges.
  */
 
-import { MONACO_BRIDGE_CONSTANTS } from '../shared/constants';
+import { BRIDGE } from '../shared/bridge';
+import { isCheckUrl, isSubmitUrl, parseCheckResponse, parseSubmitExchange } from '../leetcode/leetcode-api';
 
-// Prevent duplicate execution if both declarative and programmatic injections run
-if ((window as any).__LEET_VAULT_PAGE_BRIDGE_INITIALIZED__) {
-  // Already active in this page world
-} else {
-  (window as any).__LEET_VAULT_PAGE_BRIDGE_INITIALIZED__ = true;
-
-  /**
-   * Updates the shared hidden DOM bridge element for instant synchronous reads.
-   */
-  function updateSharedDomElement(code: string | null): void {
-    if (typeof document === 'undefined') return;
-    try {
-      let bridgeEl = document.getElementById(MONACO_BRIDGE_CONSTANTS.SYNC_DOM_ID);
-      if (!bridgeEl) {
-        bridgeEl = document.createElement('div');
-        bridgeEl.id = MONACO_BRIDGE_CONSTANTS.SYNC_DOM_ID;
-        bridgeEl.style.display = 'none';
-        bridgeEl.setAttribute('aria-hidden', 'true');
-        (document.body || document.documentElement).appendChild(bridgeEl);
-      }
-      bridgeEl.textContent = code ?? '';
-    } catch {
-      // DOM bridge update failure is non-fatal
-    }
+declare global {
+  interface Window {
+    __LEET_VAULT_BRIDGE__?: boolean;
   }
-
-  /**
-   * Extracts the full, pristine source code from the active LeetCode solution editor.
-   * Traverses Monaco editors and models, explicitly distinguishing the solution editor
-   * from testcase, console, or description inputs.
-   */
-  function getActiveMonacoSource(): string | null {
-    const win = window as any;
-    const monaco = win.monaco;
-    if (!monaco || !monaco.editor) {
-      return null;
-    }
-
-    // 1. Prioritize active Monaco Code Editor instance (monaco.editor.getEditors())
-    if (typeof monaco.editor.getEditors === 'function') {
-      try {
-        const editors: any[] = monaco.editor.getEditors();
-        if (Array.isArray(editors) && editors.length > 0) {
-          // Attached editors in current document
-          const attachedEditors = editors.filter((ed) => {
-            try {
-              const dom = ed.getDomNode();
-              return dom && typeof document !== 'undefined' && document.body.contains(dom);
-            } catch {
-              return false;
-            }
-          });
-
-          // Filter for editors belonging to the main solution code editor container
-          const solutionEditors = attachedEditors.filter((ed) => {
-            try {
-              const dom: HTMLElement | null = ed.getDomNode();
-              if (!dom) return false;
-
-              // Exclude editors located in testcase, console, or debug panels
-              const isExcluded = !!dom.closest(
-                '[class*="console"], [class*="testcase"], [id*="testcase"], [data-cy="testcase"], [class*="test-case"]'
-              );
-              if (isExcluded) return false;
-
-              // Explicitly match LeetCode code editor container selectors
-              const isSolutionContainer = !!dom.closest(
-                '[data-track-load="code_editor"], [data-cy="code-editor"], #editor, .editor-container, [class*="editor-wrapper"], [class*="code-editor"], [class*="coding-area"], [class*="playground-editor"]'
-              );
-              if (isSolutionContainer) return true;
-
-              // Geometric check: the main solution code editor has significant height and width
-              const rect = dom.getBoundingClientRect();
-              return rect.height > 100 && rect.width > 120;
-            } catch {
-              return false;
-            }
-          });
-
-          const candidates = solutionEditors.length > 0 ? solutionEditors : attachedEditors;
-
-          // Prefer editor with active text/widget focus (user was typing in it or clicked Submit)
-          const focusedEditor = candidates.find((ed) => {
-            try {
-              return (
-                (typeof ed.hasTextFocus === 'function' && ed.hasTextFocus()) ||
-                (typeof ed.hasWidgetFocus === 'function' && ed.hasWidgetFocus())
-              );
-            } catch {
-              return false;
-            }
-          });
-
-          const chosenEditor = focusedEditor || candidates[0];
-          if (chosenEditor) {
-            const model = chosenEditor.getModel();
-            if (model && typeof model.getValue === 'function') {
-              const val = model.getValue();
-              if (typeof val === 'string' && val.length > 0) {
-                return val;
-              }
-            }
-          }
-        }
-      } catch {
-        // Fall through to getModels()
-      }
-    }
-
-    // 2. Query Monaco Text Models (monaco.editor.getModels())
-    if (typeof monaco.editor.getModels === 'function') {
-      try {
-        const models: any[] = monaco.editor.getModels();
-        if (Array.isArray(models) && models.length > 0) {
-          // Exclude testcase, console, input, and output models
-          const nonTestModels = models.filter((m) => {
-            try {
-              const uri = m.uri ? m.uri.toString().toLowerCase() : '';
-              if (
-                uri.includes('input') ||
-                uri.includes('output') ||
-                uri.includes('testcase') ||
-                uri.includes('console')
-              ) {
-                return false;
-              }
-              const lang = typeof m.getLanguageId === 'function' ? m.getLanguageId() : '';
-              if (lang === 'plaintext') {
-                return false;
-              }
-              return true;
-            } catch {
-              return true;
-            }
-          });
-
-          const pool = nonTestModels.length > 0 ? nonTestModels : models;
-
-          // Rank models based on LeetCode solution structural features
-          let bestModel: any = null;
-          let bestScore = -1;
-
-          for (const m of pool) {
-            try {
-              const val = m.getValue();
-              if (typeof val !== 'string' || val.length === 0) continue;
-
-              let score = 0;
-              if (val.includes('class Solution')) score += 100;
-              if (val.includes('public:') || val.includes('def ') || val.includes('function') || val.includes('#include')) {
-                score += 50;
-              }
-              if (val.includes('return ')) score += 10;
-              score += Math.min(val.split('\n').length, 50);
-
-              if (score > bestScore) {
-                bestScore = score;
-                bestModel = m;
-              }
-            } catch {
-              // Ignore
-            }
-          }
-
-          if (bestModel) {
-            const val = bestModel.getValue();
-            if (typeof val === 'string' && val.length > 0) {
-              return val;
-            }
-          }
-
-          // Fallback to any non-empty model
-          for (const m of models) {
-            try {
-              const val = m.getValue();
-              if (typeof val === 'string' && val.length > 0) {
-                return val;
-              }
-            } catch {
-              // Ignore
-            }
-          }
-        }
-      } catch {
-        // Fall through
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * Responds to extraction requests from the isolated content script.
-   */
-  function handleSourceRequest(requestId?: string): void {
-    const code = getActiveMonacoSource();
-    updateSharedDomElement(code);
-
-    const payload = {
-      source: code,
-      length: code ? code.length : 0,
-      lineCount: code ? code.split('\n').length : 0,
-      requestId,
-    };
-
-    // 1. Dispatch custom DOM event
-    try {
-      document.dispatchEvent(
-        new CustomEvent(MONACO_BRIDGE_CONSTANTS.RESPONSE_EVENT, { detail: payload })
-      );
-    } catch {
-      // Ignore
-    }
-
-    // 2. Post window message
-    try {
-      window.postMessage(
-        {
-          channel: MONACO_BRIDGE_CONSTANTS.CHANNEL_PAGE_BRIDGE,
-          type: MONACO_BRIDGE_CONSTANTS.RESPONSE_EVENT,
-          ...payload,
-        },
-        '*'
-      );
-    } catch {
-      // Ignore
-    }
-  }
-
-  // Listen for CustomEvent requests
-  document.addEventListener(MONACO_BRIDGE_CONSTANTS.REQUEST_EVENT, (e: any) => {
-    handleSourceRequest(e.detail?.requestId);
-  });
-
-  // Listen for postMessage requests
-  window.addEventListener('message', (event) => {
-    if (
-      event.data &&
-      event.data.channel === MONACO_BRIDGE_CONSTANTS.CHANNEL_CONTENT_SCRIPT &&
-      event.data.type === MONACO_BRIDGE_CONSTANTS.REQUEST_EVENT
-    ) {
-      handleSourceRequest(event.data.requestId);
-    }
-  });
-
-  // Periodically synchronize shared DOM bridge to support instantaneous synchronous reads
-  try {
-    const syncInterval = setInterval(() => {
-      const code = getActiveMonacoSource();
-      if (code) {
-        updateSharedDomElement(code);
-      }
-    }, 1500);
-
-    // Initial sync
-    setTimeout(() => {
-      const code = getActiveMonacoSource();
-      if (code) {
-        updateSharedDomElement(code);
-      }
-    }, 500);
-  } catch {
-    // Ignore
-  }
-
-  console.log('[Leet-Vault] Page-world Monaco bridge initialized.');
 }
+
+function post(type: string, payload: unknown): void {
+  try {
+    window.postMessage({ channel: BRIDGE.CHANNEL, type, payload }, window.location.origin);
+  } catch {
+    // Never let the observer break the page.
+  }
+}
+
+function inspect(url: string, method: string, requestBody: string | null, responseBody: string | null): void {
+  try {
+    if (isSubmitUrl(url)) {
+      const submitted = parseSubmitExchange(url, method, requestBody, responseBody);
+      if (submitted) post(BRIDGE.SUBMITTED, submitted);
+    } else if (isCheckUrl(url)) {
+      const result = parseCheckResponse(url, responseBody);
+      if (result && result.finished) post(BRIDGE.RESULT, result);
+    }
+  } catch {
+    // Ignore malformed traffic.
+  }
+}
+
+function isInteresting(url: string): boolean {
+  return isSubmitUrl(url) || isCheckUrl(url);
+}
+
+function installFetchObserver(): void {
+  const originalFetch = window.fetch;
+  if (typeof originalFetch !== 'function') return;
+
+  window.fetch = async function (this: unknown, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    let url = '';
+    let method = 'GET';
+    let requestBody: string | null = null;
+
+    try {
+      url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (isInteresting(url)) {
+        if (typeof init?.body === 'string') {
+          requestBody = init.body;
+        } else if (input instanceof Request && !init?.body) {
+          requestBody = await input.clone().text().catch(() => null);
+        }
+      }
+    } catch {
+      // Fall through to the original fetch untouched.
+    }
+
+    const response = await originalFetch.call(this, input as RequestInfo, init);
+
+    if (url && isInteresting(url)) {
+      response
+        .clone()
+        .text()
+        .then((text) => inspect(url, method, requestBody, text))
+        .catch(() => undefined);
+    }
+    return response;
+  } as typeof window.fetch;
+}
+
+function installXhrObserver(): void {
+  const proto = XMLHttpRequest.prototype;
+  const originalOpen = proto.open;
+  const originalSend = proto.send;
+  const meta = new WeakMap<XMLHttpRequest, { method: string; url: string }>();
+
+  proto.open = function (this: XMLHttpRequest, method: string, url: string | URL, ...rest: unknown[]) {
+    try {
+      meta.set(this, { method: String(method).toUpperCase(), url: String(url) });
+    } catch {
+      // ignore
+    }
+    return (originalOpen as (...args: unknown[]) => void).call(this, method, url, ...rest);
+  } as typeof proto.open;
+
+  proto.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
+    const info = meta.get(this);
+    if (info && isInteresting(info.url)) {
+      const requestBody = typeof body === 'string' ? body : null;
+      this.addEventListener('load', () => {
+        try {
+          let text: string | null = null;
+          if (this.responseType === '' || this.responseType === 'text') {
+            text = this.responseText;
+          } else if (this.responseType === 'json') {
+            text = JSON.stringify(this.response);
+          }
+          inspect(info.url, info.method, requestBody, text);
+        } catch {
+          // ignore
+        }
+      });
+    }
+    return originalSend.call(this, body as XMLHttpRequestBodyInit | null);
+  };
+}
+
+if (!window.__LEET_VAULT_BRIDGE__) {
+  window.__LEET_VAULT_BRIDGE__ = true;
+  installFetchObserver();
+  installXhrObserver();
+}
+
+export {};

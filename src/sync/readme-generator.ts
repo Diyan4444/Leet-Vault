@@ -1,4 +1,4 @@
-import { LeetCodeProblem, ExistingSolutionFile } from '../shared/types';
+import { LeetCodeProblem } from '../shared/types';
 import { resolveLanguage } from '../leetcode/language-map';
 
 export interface SolutionRowData {
@@ -13,6 +13,36 @@ export interface SolutionRowData {
 function escapeMarkdownTableCell(value: string): string {
   if (!value) return '';
   return String(value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+export interface RootProblemEntry {
+  id: string;
+  title: string;
+  folder: string;
+  difficulty?: string;
+  count: number;
+}
+
+export interface ParsedSolutionRow {
+  name: string;
+  filename: string;
+  language?: string;
+  runtime?: string;
+  memory?: string;
+}
+
+function unescapeCell(value: string): string {
+  return value.replace(/\\\|/g, '|').trim();
+}
+
+/** Splits a markdown table row on unescaped pipes. */
+function splitRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split(/(?<!\\)\|/).map(unescapeCell);
+}
+
+function isFileReadme(name: string): boolean {
+  return name.toLowerCase() === 'readme.md';
 }
 
 export interface ProblemReadmeOptions {
@@ -140,7 +170,7 @@ export class ReadmeGenerator {
    */
   static updateRootReadmeContent(
     currentContent: string,
-    problemList: Array<{ id: string; title: string; folder: string; difficulty?: string; count: number }>
+    problemList: RootProblemEntry[]
   ): string {
     const startTag = '<!-- LEETCODE-SYNC:START -->';
     const endTag = '<!-- LEETCODE-SYNC:END -->';
@@ -179,5 +209,118 @@ export class ReadmeGenerator {
     }
 
     return `# LeetCode Solutions\n\n${tableSection}\n`;
+  }
+
+  /**
+   * Reads the Leet-Vault solutions table of an existing problem README so that
+   * names, runtime and memory of older solutions survive a rebuild.
+   */
+  static parseProblemReadmeRows(content: string | undefined): ParsedSolutionRow[] {
+    if (!content) return [];
+    let section = content;
+    const start = content.indexOf(PROBLEM_SOLUTIONS_START);
+    const end = content.indexOf(PROBLEM_SOLUTIONS_END);
+    if (start !== -1 && end > start) {
+      section = content.slice(start, end);
+    }
+
+    const lines = section.split(/\r?\n/).map((l) => l.trim());
+    const headerIdx = lines.findIndex((l) => l.startsWith('|') && /\|\s*File\s*\|/i.test(l));
+    if (headerIdx === -1) return [];
+
+    const headers = splitRow(lines[headerIdx]).map((h) => h.toLowerCase());
+    const col = (name: string) => headers.indexOf(name);
+    const iName = col('solution');
+    const iFile = col('file');
+    const iLang = col('language');
+    const iRuntime = col('runtime');
+    const iMemory = col('memory');
+
+    const rows: ParsedSolutionRow[] = [];
+    for (let i = headerIdx + 2; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.startsWith('|')) break;
+      const cells = splitRow(line);
+      const fileCell = cells[iFile] || '';
+      const link = fileCell.match(/\]\(\.\/([^)]+)\)/);
+      const filename = link ? decodeURIComponent(link[1]) : fileCell.replace(/^\[|\]$/g, '');
+      if (!filename) continue;
+      const clean = (v?: string) => (v && v !== '-' ? v : undefined);
+      rows.push({
+        filename,
+        name: clean(cells[iName]) || filename.replace(/\.[^/.]+$/, ''),
+        language: iLang >= 0 ? clean(cells[iLang]) : undefined,
+        runtime: iRuntime >= 0 ? clean(cells[iRuntime]) : undefined,
+        memory: iMemory >= 0 ? clean(cells[iMemory]) : undefined,
+      });
+    }
+    return rows;
+  }
+
+  /**
+   * Builds the solutions table rows from the files actually present in the folder.
+   * Order: rows already in the README (in their order), then untracked files by name,
+   * then the newly saved solution. Numbering is always 1..N.
+   */
+  static buildSolutionRows(
+    folderFileNames: string[],
+    existingRows: ParsedSolutionRow[],
+    current: { filename: string; name: string; language: string; runtime?: string; memory?: string },
+    languageOf: (filename: string) => string
+  ): SolutionRowData[] {
+    const present = new Set(folderFileNames.filter((n) => !isFileReadme(n)).map((n) => n.toLowerCase()));
+    present.add(current.filename.toLowerCase());
+
+    const ordered: ParsedSolutionRow[] = [];
+    const seen = new Set<string>();
+    for (const row of existingRows) {
+      const key = row.filename.toLowerCase();
+      if (!present.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      ordered.push(row);
+    }
+    for (const name of [...folderFileNames].sort((a, b) => a.localeCompare(b))) {
+      const key = name.toLowerCase();
+      if (isFileReadme(name) || seen.has(key) || key === current.filename.toLowerCase()) continue;
+      seen.add(key);
+      ordered.push({ filename: name, name: name.replace(/\.[^/.]+$/, '').replace(/-/g, ' ') });
+    }
+
+    const currentKey = current.filename.toLowerCase();
+    const currentRow: ParsedSolutionRow = { ...current };
+    const existingIndex = ordered.findIndex((r) => r.filename.toLowerCase() === currentKey);
+    if (existingIndex >= 0) {
+      ordered[existingIndex] = currentRow; // replaced file keeps its position
+    } else {
+      ordered.push(currentRow);
+    }
+
+    return ordered.map((row, idx) => ({
+      number: idx + 1,
+      name: row.name,
+      filename: row.filename,
+      language: row.language || languageOf(row.filename),
+      runtime: row.runtime,
+      memory: row.memory,
+    }));
+  }
+
+  /** Parses the problem rows of the root README overview table. */
+  static parseRootReadmeRows(content: string): Map<string, RootProblemEntry> {
+    const map = new Map<string, RootProblemEntry>();
+    const rowRegex = /^\|\s*([^|]+?)\s*\|\s*\[([^\]]+)\]\(\.\/([^)]+)\)\s*\|\s*([^|]*?)\s*\|\s*(\d+)\s*\|\s*$/gm;
+    let match: RegExpExecArray | null;
+    while ((match = rowRegex.exec(content)) !== null) {
+      const id = match[1].trim();
+      if (id === '#' || /^-+$/.test(id)) continue;
+      map.set(id, {
+        id,
+        title: match[2].trim(),
+        folder: match[3].trim(),
+        difficulty: match[4].trim() && match[4].trim() !== '-' ? match[4].trim() : undefined,
+        count: parseInt(match[5], 10) || 1,
+      });
+    }
+    return map;
   }
 }

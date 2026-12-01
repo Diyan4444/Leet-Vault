@@ -342,3 +342,39 @@ input[type="checkbox"] {
 .btn-secondary:hover {
   background-color: var(--border-color);
 }
+
+/* GitHub device-flow sign-in */
+.device-flow {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-color);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 460px;
+}
+.device-step {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.device-code-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.device-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  padding: 6px 14px;
+  border-radius: 8px;
+  border: 1px dashed var(--primary);
+  color: var(--text-main);
+  background: var(--card-bg);
+  user-select: all;
+}

@@ -1,6 +1,15 @@
 import { GitHubClient } from './client';
 import { GitHubContentItem, GitHubFileCommitResponse, GitHubApiError } from './types';
 
+/** Encodes each path segment while keeping "/" separators. */
+export function encodePath(path: string): string {
+  return path
+    .replace(/^\/+/, '')
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+}
+
 export class GitHubContentsService {
   /**
    * Encodes a UTF-8 string to base64 properly handling multi-byte unicode characters.
@@ -39,7 +48,7 @@ export class GitHubContentsService {
     ref = 'main'
   ): Promise<GitHubContentItem | GitHubContentItem[] | null> {
     const client = new GitHubClient(token);
-    const cleanPath = path.replace(/^\/+/, '');
+    const cleanPath = encodePath(path);
     const url = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${cleanPath}?ref=${encodeURIComponent(ref)}`;
 
     try {
@@ -79,7 +88,7 @@ export class GitHubContentsService {
     // fetch the raw file content securely using the authenticated GitHub API endpoint.
     // This ensures private repositories work seamlessly without leaking tokens or relying on unauthenticated download_url.
     const client = new GitHubClient(token);
-    const cleanPath = path.replace(/^\/+/, '');
+    const cleanPath = encodePath(path);
     const rawContentUrl = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${cleanPath}?ref=${encodeURIComponent(ref)}`;
     try {
       const rawText = await client.requestRawText(rawContentUrl);
@@ -107,7 +116,7 @@ export class GitHubContentsService {
     sha?: string
   ): Promise<GitHubFileCommitResponse> {
     const client = new GitHubClient(token);
-    const cleanPath = path.replace(/^\/+/, '');
+    const cleanPath = encodePath(path);
     const base64Content = this.encodeBase64(content);
 
     const body: Record<string, unknown> = {

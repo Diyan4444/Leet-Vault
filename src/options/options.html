@@ -43,8 +43,23 @@
             Connect GitHub Account
           </button>
           <span class="field-hint" style="display: block; margin-top: 8px;">
-            Secure token exchange handled via official OAuth. No client secrets are stored in the extension.
+            Sign-in uses GitHub's device flow with your own OAuth app. Your token goes straight from GitHub to this browser; no server is involved.
           </span>
+
+          <!-- Device flow panel -->
+          <div id="device-flow-box" class="device-flow" style="display: none;">
+            <div class="device-step">1. Copy this code</div>
+            <div class="device-code-row">
+              <code id="device-user-code" class="device-code">XXXX-XXXX</code>
+              <button id="copy-device-code-btn" class="btn btn-secondary" type="button">Copy</button>
+            </div>
+            <div class="device-step">2. Paste it on GitHub and click <strong>Authorize</strong></div>
+            <div class="device-code-row">
+              <button id="open-device-page-btn" class="btn btn-primary" type="button">Open github.com/login/device ↗</button>
+              <button id="cancel-device-flow-btn" class="btn btn-secondary" type="button">Cancel</button>
+            </div>
+            <div id="device-flow-status" class="field-hint">Waiting for you to authorize on GitHub…</div>
+          </div>
         </div>
 
         <!-- Authenticated account box -->
@@ -114,14 +129,6 @@
       <!-- Sync Preferences Section -->
       <section id="sync-section" class="card">
         <h2>Sync Preferences</h2>
-
-        <div class="toggle-group">
-          <div class="toggle-info">
-            <label class="toggle-label" for="sync-accepted-toggle">Sync only accepted submissions</label>
-            <span class="field-hint">Only show the solution-saving popup for submissions that passed all tests.</span>
-          </div>
-          <input type="checkbox" id="sync-accepted-toggle" checked />
-        </div>
 
         <div class="toggle-group">
           <div class="toggle-info">

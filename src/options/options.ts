@@ -1,6 +1,5 @@
-import { StorageService } from '../shared/storage';
 import { MESSAGES } from '../shared/constants';
-import { ExtensionSettings, GitHubUser, ConnectionState, PendingQueueItem } from '../shared/types';
+import { PublicSettings, GitHubUser, ConnectionState, PendingQueueItem, SettingsUpdate } from '../shared/types';
 import { parseGitHubRepoUrl, escapeHtml } from '../utils/sanitize';
 import { GitHubBranchItem } from '../github/types';
 
@@ -25,7 +24,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   const optionsQueueList = document.getElementById('options-queue-list') as HTMLElement;
 
   // Preference toggles
-  const syncAcceptedToggle = document.getElementById('sync-accepted-toggle') as HTMLInputElement;
   const duplicateDetectionToggle = document.getElementById('duplicate-detection-toggle') as HTMLInputElement;
   const autoSyncToggle = document.getElementById('auto-sync-toggle') as HTMLInputElement;
   const ownerOnlyToggle = document.getElementById('owner-only-toggle') as HTMLInputElement;
@@ -185,12 +183,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         isConnected: boolean;
         isRepoVerified: boolean;
         user: GitHubUser | null;
-        settings: ExtensionSettings;
+        settings: PublicSettings;
         connectionState?: ConnectionState;
         pendingQueue?: PendingQueueItem[];
       }) => {
-        const settings = response?.settings || (await StorageService.getSettings());
-        const user = response?.user || (await StorageService.getGitHubUser());
+        if (chrome.runtime.lastError || !response?.settings) {
+          showBanner('Could not load settings from the background service.', 'error');
+          return;
+        }
+        const settings = response.settings;
+        const user = response.user;
 
         if (response?.isConnected && user) {
           setAuthenticatedState(user.login);
@@ -211,7 +213,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         rootFolderInput.value = settings.repoConfig.rootFolder || '';
-        syncAcceptedToggle.checked = settings.syncOnlyAccepted;
         duplicateDetectionToggle.checked = settings.duplicateDetection;
         autoSyncToggle.checked = settings.autoSync;
         ownerOnlyToggle.checked = !!settings.ownerOnlyMode;
@@ -230,24 +231,100 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Initial load
   loadAuthoritativeStatus();
 
-  // 1. Connect GitHub OAuth Handler
-  connectOauthBtn.addEventListener('click', () => {
+  // 1. Connect GitHub (Device Flow): the background talks to GitHub; this page only
+  //    shows the user code and asks the background to poll at GitHub's interval.
+  const deviceFlowBox = document.getElementById('device-flow-box') as HTMLElement;
+  const deviceUserCode = document.getElementById('device-user-code') as HTMLElement;
+  const copyDeviceCodeBtn = document.getElementById('copy-device-code-btn') as HTMLButtonElement;
+  const openDevicePageBtn = document.getElementById('open-device-page-btn') as HTMLButtonElement;
+  const cancelDeviceFlowBtn = document.getElementById('cancel-device-flow-btn') as HTMLButtonElement;
+  const deviceFlowStatus = document.getElementById('device-flow-status') as HTMLElement;
+
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let verificationUri = 'https://github.com/login/device';
+
+  function resetDeviceFlowUi() {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = null;
+    deviceFlowBox.style.display = 'none';
+    connectOauthBtn.disabled = false;
+    connectOauthBtn.textContent = 'Connect GitHub Account';
+  }
+
+  function schedulePoll(intervalSeconds: number) {
+    pollTimer = setTimeout(() => {
+      chrome.runtime.sendMessage(
+        { type: MESSAGES.POLL_DEVICE_FLOW },
+        (res: { status: string; interval?: number; user?: GitHubUser; error?: string }) => {
+          if (chrome.runtime.lastError || !res) {
+            schedulePoll(intervalSeconds);
+            return;
+          }
+          if (res.status === 'pending') {
+            schedulePoll(res.interval || intervalSeconds);
+            return;
+          }
+          resetDeviceFlowUi();
+          if (res.status === 'success' && res.user) {
+            showBanner(`✓ Connected as @${res.user.login}`, 'success');
+            loadAuthoritativeStatus();
+          } else if (res.status !== 'idle') {
+            showBanner(res.error || 'GitHub sign-in did not complete.', 'error');
+          }
+        }
+      );
+    }, Math.max(1, intervalSeconds) * 1000);
+  }
+
+  function startDeviceFlow() {
     connectOauthBtn.disabled = true;
-    connectOauthBtn.textContent = 'Connecting with GitHub...';
+    connectOauthBtn.textContent = 'Requesting a code from GitHub…';
 
-    chrome.runtime.sendMessage({ type: MESSAGES.START_OAUTH_FLOW }, (res) => {
-      connectOauthBtn.disabled = false;
-      connectOauthBtn.textContent = 'Connect GitHub Account';
-
-      if (!res || !res.success) {
-        showBanner(res?.error || 'OAuth authorization was cancelled or failed.', 'error');
-        return;
+    chrome.runtime.sendMessage(
+      { type: MESSAGES.START_DEVICE_FLOW },
+      (res: { success: boolean; userCode?: string; verificationUri?: string; interval?: number; error?: string }) => {
+        if (chrome.runtime.lastError || !res?.success || !res.userCode) {
+          resetDeviceFlowUi();
+          showBanner(res?.error || 'Could not start GitHub sign-in.', 'error');
+          return;
+        }
+        verificationUri = res.verificationUri || verificationUri;
+        deviceUserCode.textContent = res.userCode;
+        deviceFlowStatus.textContent = 'Waiting for you to authorize on GitHub…';
+        deviceFlowBox.style.display = 'flex';
+        connectOauthBtn.textContent = 'Waiting for GitHub…';
+        navigator.clipboard?.writeText(res.userCode).catch(() => undefined);
+        schedulePoll(res.interval || 5);
       }
+    );
+  }
 
-      showBanner(`✓ Successfully connected as @${res.user.login}!`, 'success');
-      loadAuthoritativeStatus();
-    });
+  connectOauthBtn.addEventListener('click', startDeviceFlow);
+
+  copyDeviceCodeBtn.addEventListener('click', () => {
+    navigator.clipboard
+      ?.writeText(deviceUserCode.textContent || '')
+      .then(() => {
+        copyDeviceCodeBtn.textContent = 'Copied';
+        setTimeout(() => (copyDeviceCodeBtn.textContent = 'Copy'), 1500);
+      })
+      .catch(() => undefined);
   });
+
+  openDevicePageBtn.addEventListener('click', () => {
+    chrome.tabs.create({ url: verificationUri });
+  });
+
+  cancelDeviceFlowBtn.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: MESSAGES.CANCEL_DEVICE_FLOW }, () => undefined);
+    resetDeviceFlowUi();
+  });
+
+  // The popup opens this page with #connect to start sign-in immediately.
+  if (window.location.hash === '#connect') {
+    history.replaceState(null, '', window.location.pathname);
+    startDeviceFlow();
+  }
 
   // 2. Disconnect Handler
   disconnectBtn.addEventListener('click', () => {
@@ -296,7 +373,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           rootFolder: rootFolderInput.value.trim(),
         },
       },
-      async (res: { success?: boolean; isOwner?: boolean; error?: string; settings?: ExtensionSettings }) => {
+      async (res: { success?: boolean; isOwner?: boolean; error?: string; branch?: string }) => {
         verifyRepoBtn.disabled = false;
 
         if (!res || !res.success) {
@@ -306,47 +383,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         setRepoVerifiedState(owner, repo, res.isOwner ?? true);
-        await loadBranches(owner, repo, branchSelect.value || 'main');
+        await loadBranches(owner, repo, res.branch || branchSelect.value || 'main');
         showBanner(`✓ Successfully verified push access and linked ${owner}/${repo}!`, 'success');
       }
     );
   });
 
-  // 4. Save Settings Handler
-  saveSettingsBtn.addEventListener('click', async () => {
+  // 4. Save Settings Handler (repository identity is only changed by "Verify Repository")
+  saveSettingsBtn.addEventListener('click', () => {
     const rawUrl = repoUrlInput.value.trim();
-    let owner = verifiedOwner;
-    let repo = verifiedRepo;
-
-    if (rawUrl) {
-      const parsed = parseGitHubRepoUrl(rawUrl);
-      if (parsed) {
-        if (parsed.owner !== verifiedOwner || parsed.repo !== verifiedRepo) {
-          showBanner('Repository URL was modified. Please click "Verify Repository" to confirm write permissions before saving.', 'error');
-          return;
-        }
-        owner = parsed.owner;
-        repo = parsed.repo;
-      }
-    } else {
-      owner = '';
-      repo = '';
-    }
-
-    const branch = branchSelect.value || 'main';
-    const rootFolder = rootFolderInput.value.trim();
-    const current = await StorageService.getSettings();
-
-    const newSettings: Partial<ExtensionSettings> = {
-      repoConfig: {
-        owner,
-        repo,
-        branch,
-        rootFolder,
-        verified: !!(owner && repo && owner === verifiedOwner && repo === verifiedRepo),
-        verifiedAt: current.repoConfig.verifiedAt,
-      },
-      syncOnlyAccepted: syncAcceptedToggle.checked,
+    const update: SettingsUpdate = {
       duplicateDetection: duplicateDetectionToggle.checked,
       autoSync: autoSyncToggle.checked,
       ownerOnlyMode: ownerOnlyToggle.checked,
@@ -357,7 +403,28 @@ document.addEventListener('DOMContentLoaded', async () => {
       theme: themeSelect.value as 'light' | 'dark' | 'system',
     };
 
-    await StorageService.saveSettings(newSettings);
-    showBanner('Settings saved successfully!', 'success');
+    if (!rawUrl) {
+      update.unlinkRepository = true;
+    } else {
+      const parsed = parseGitHubRepoUrl(rawUrl);
+      if (!parsed || parsed.owner !== verifiedOwner || parsed.repo !== verifiedRepo) {
+        showBanner('Repository URL was modified. Please click "Verify Repository" to confirm write permissions before saving.', 'error');
+        return;
+      }
+      update.branch = branchSelect.value || 'main';
+      update.rootFolder = rootFolderInput.value.trim();
+    }
+
+    saveSettingsBtn.disabled = true;
+    chrome.runtime.sendMessage({ type: MESSAGES.SAVE_SETTINGS, payload: update }, (res: { success?: boolean; error?: string }) => {
+      saveSettingsBtn.disabled = false;
+      if (chrome.runtime.lastError || !res?.success) {
+        showBanner(res?.error || 'Saving settings failed.', 'error');
+        return;
+      }
+      if (update.unlinkRepository) setRepoUnverifiedState();
+      showBanner('Settings saved successfully!', 'success');
+      loadAuthoritativeStatus();
+    });
   });
 });

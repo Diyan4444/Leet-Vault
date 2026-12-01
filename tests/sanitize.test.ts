@@ -1,11 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
   sanitizeSolutionName,
-  buildSolutionFilename,
   formatProblemFolderName,
   parseGitHubRepoUrl,
   sanitizeRootFolder,
 } from '../src/utils/sanitize';
+import { FilenameManager } from '../src/sync/filename-manager';
 
 describe('Filename and Problem Sanitization', () => {
   it('sanitizes solution names correctly according to product rules', () => {
@@ -25,11 +25,14 @@ describe('Filename and Problem Sanitization', () => {
   });
 
   it('builds full solution filenames with correct language extensions', () => {
-    expect(buildSolutionFilename('Heap Sort', 'cpp')).toBe('heap-sort.cpp');
-    expect(buildSolutionFilename('Merge Sort', 'python3')).toBe('merge-sort.py');
-    expect(buildSolutionFilename('Quick Sort', 'java')).toBe('quick-sort.java');
-    expect(buildSolutionFilename('Bubble Sort', 'c++')).toBe('bubble-sort.cpp');
-    expect(buildSolutionFilename('', 'cpp')).toBe('solution.cpp');
+    const name = (n: string, lang: string) => FilenameManager.resolveTargetFilename(n, [], lang).fileName;
+    expect(name('Heap Sort', 'cpp')).toBe('heap-sort.cpp');
+    expect(name('Merge Sort', 'python3')).toBe('merge-sort.py');
+    expect(name('Quick Sort', 'java')).toBe('quick-sort.java');
+    expect(name('Bubble Sort', 'c++')).toBe('bubble-sort.cpp');
+    expect(name('Two Pointers', 'golang')).toBe('two-pointers.go');
+    expect(name('', 'cpp')).toBe('solution-1.cpp');
+    expect(name('!!!', 'cpp')).toBe('solution.cpp');
   });
 
   it('formats deterministic problem folder names with 4-digit zero-padding', () => {
@@ -37,6 +40,12 @@ describe('Filename and Problem Sanitization', () => {
     expect(formatProblemFolderName('1', 'two-sum')).toBe('0001-two-sum');
     expect(formatProblemFolderName(2, 'add-two-numbers')).toBe('0002-add-two-numbers');
     expect(formatProblemFolderName(1500, 'design-a-leaderboard')).toBe('1500-design-a-leaderboard');
+  });
+
+  it('never lets problem IDs or slugs introduce path separators', () => {
+    expect(formatProblemFolderName('../../x', 'two-sum')).toBe('000x-two-sum');
+    expect(formatProblemFolderName('LCP 01', 'a/b')).toBe('LCP-01-a-b');
+    expect(formatProblemFolderName('/', '..')).toBe('0000');
   });
 
   it('validates and parses GitHub repository URLs correctly', () => {

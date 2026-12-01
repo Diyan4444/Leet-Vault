@@ -76,9 +76,8 @@ export interface ProblemDirectoryState {
 export interface SyncRequest {
   submission: LeetCodeSubmission;
   customSolutionName?: string; // e.g. "Heap Sort"
-  overwriteSha?: string; // If replacing an existing file
+  overwriteSha?: string; // SHA of the file the user chose to replace (must still match on GitHub)
   forceSaveAnyway?: boolean;
-  cachedDirState?: ProblemDirectoryState;
 }
 
 export interface SyncResult {
@@ -93,7 +92,11 @@ export interface SyncResult {
   rootReadmeUpdated?: boolean;
   conflictType?: 'DUPLICATE_NAME' | 'DUPLICATE_CODE' | 'GITHUB_ERROR';
   existingSolutionName?: string;
+  /** Current blob SHA of the conflicting file, so "Replace Existing" never uses a stale SHA. */
+  existingSha?: string;
   queuedForRetry?: boolean;
+  /** A retry found the identical code already on GitHub (e.g. the first attempt actually landed). */
+  alreadySynced?: boolean;
 }
 
 export interface PendingQueueItem {
@@ -109,11 +112,9 @@ export interface PendingQueueItem {
 }
 
 export interface ExtensionSettings {
-  githubToken?: string; // OAuth access token
-  authMethod: 'oauth';
+  githubToken?: string; // OAuth access token (never leaves the background worker)
   repoConfig: GitHubRepoConfig;
   autoSync: boolean;
-  syncOnlyAccepted: boolean;
   duplicateDetection: boolean;
   generateProblemReadme: boolean;
   updateRootReadme: boolean;
@@ -121,7 +122,24 @@ export interface ExtensionSettings {
   includeMemoryInReadme: boolean;
   theme: 'light' | 'dark' | 'system';
   ownerOnlyMode?: boolean;
-  oauthBrokerUrl?: string;
+}
+
+/** Settings as exposed outside the background worker: the token is never included. */
+export type PublicSettings = Omit<ExtensionSettings, 'githubToken'>;
+
+/** User-editable preferences accepted by SAVE_SETTINGS. Repository identity is only set by verification. */
+export interface SettingsUpdate {
+  autoSync?: boolean;
+  duplicateDetection?: boolean;
+  generateProblemReadme?: boolean;
+  updateRootReadme?: boolean;
+  includeRuntimeInReadme?: boolean;
+  includeMemoryInReadme?: boolean;
+  theme?: 'light' | 'dark' | 'system';
+  ownerOnlyMode?: boolean;
+  branch?: string;
+  rootFolder?: string;
+  unlinkRepository?: boolean;
 }
 
 export interface SyncHistoryItem {

@@ -1,147 +1,145 @@
 import { GitHubAuthService } from './repositories';
 import { StorageService } from '../shared/storage';
 import { GitHubUser } from '../shared/types';
+import { GITHUB_CLIENT_ID, GITHUB_OAUTH_SCOPE } from '../shared/constants';
+import { pollForToken, requestDeviceCode } from './device-flow';
 
-export class GitHubOAuthClient {
-  public static DEFAULT_BROKER_URL = 'https://leet-git-hub.vercel.app';
+/** Sign-in state kept only in the background (device_code never leaves it). */
+interface PendingDeviceFlow {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresAt: number;
+  interval: number;
+  nextPollAt: number;
+}
 
-  /**
-   * Validates broker URL against approved origins (HTTPS, matching default broker host, or localhost in dev).
-   */
-  static isValidBrokerUrl(brokerUrl: string): boolean {
-    if (!brokerUrl || typeof brokerUrl !== 'string') return false;
-    try {
-      const parsed = new URL(brokerUrl);
-      if (parsed.protocol === 'https:') {
-        if (parsed.hostname.endsWith('.vercel.app') || parsed.hostname === new URL(this.DEFAULT_BROKER_URL).hostname) {
-          return true;
-        }
-      }
-      if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
-        return true;
-      }
-    } catch {
-      return false;
-    }
-    return false;
+export interface DeviceFlowStart {
+  success: boolean;
+  userCode?: string;
+  verificationUri?: string;
+  expiresAt?: number;
+  interval?: number;
+  error?: string;
+}
+
+export interface DeviceFlowPoll {
+  status: 'pending' | 'success' | 'expired' | 'denied' | 'error' | 'idle';
+  interval?: number;
+  user?: GitHubUser;
+  error?: string;
+}
+
+const SESSION_KEY = 'lc_gh_device_flow';
+let memoryState: PendingDeviceFlow | null = null;
+
+// chrome.storage.session survives service-worker restarts but not browser restarts,
+// and is not readable by content scripts.
+async function loadState(): Promise<PendingDeviceFlow | null> {
+  if (typeof chrome !== 'undefined' && chrome.storage?.session) {
+    const res = await chrome.storage.session.get(SESSION_KEY);
+    return (res[SESSION_KEY] as PendingDeviceFlow) || null;
+  }
+  return memoryState;
+}
+
+async function saveState(state: PendingDeviceFlow | null): Promise<void> {
+  memoryState = state;
+  if (typeof chrome !== 'undefined' && chrome.storage?.session) {
+    if (state) await chrome.storage.session.set({ [SESSION_KEY]: state });
+    else await chrome.storage.session.remove(SESSION_KEY);
+  }
+}
+
+export class GitHubDeviceAuth {
+  static isConfigured(): boolean {
+    return /^[A-Za-z0-9._-]{8,64}$/.test(GITHUB_CLIENT_ID);
   }
 
-  /**
-   * Starts OAuth authorization flow via chrome.identity.launchWebAuthFlow
-   */
-  static async startOAuthFlow(
-    customBrokerUrl?: string
-  ): Promise<{ success: boolean; user?: GitHubUser; error?: string }> {
-    if (typeof chrome === 'undefined' || !chrome.identity || !chrome.identity.launchWebAuthFlow) {
+  /** Requests a user code from GitHub. The UI shows it and polls via poll(). */
+  static async start(): Promise<DeviceFlowStart> {
+    if (!this.isConfigured()) {
       return {
         success: false,
-        error: 'Chrome Identity API is not available in this environment.',
+        error: 'This build has no GitHub OAuth client ID. Set VITE_GITHUB_CLIENT_ID in .env and run "npm run build" again.',
       };
     }
-
-    const settings = await StorageService.getSettings();
-    const candidateUrl = (customBrokerUrl || settings.oauthBrokerUrl || this.DEFAULT_BROKER_URL).replace(/\/+$/, '');
-    const brokerUrl = this.isValidBrokerUrl(candidateUrl) ? candidateUrl : this.DEFAULT_BROKER_URL;
-    const redirectUri = chrome.identity.getRedirectURL(); // e.g. https://<ext-id>.chromiumapp.org/
-
-    // Generate cryptographically secure random state nonce for CSRF validation
-    const stateArray = new Uint8Array(16);
-    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-      crypto.getRandomValues(stateArray);
-    } else {
-      for (let i = 0; i < 16; i++) stateArray[i] = Math.floor(Math.random() * 256);
+    try {
+      const code = await requestDeviceCode(GITHUB_CLIENT_ID, GITHUB_OAUTH_SCOPE);
+      const now = Date.now();
+      const state: PendingDeviceFlow = {
+        deviceCode: code.deviceCode,
+        userCode: code.userCode,
+        verificationUri: code.verificationUri,
+        expiresAt: now + code.expiresIn * 1000,
+        interval: code.interval,
+        nextPollAt: now + code.interval * 1000,
+      };
+      await saveState(state);
+      return {
+        success: true,
+        userCode: state.userCode,
+        verificationUri: state.verificationUri,
+        expiresAt: state.expiresAt,
+        interval: state.interval,
+      };
+    } catch (err) {
+      return { success: false, error: (err as Error).message || 'Could not start GitHub sign-in.' };
     }
-    const state = Array.from(stateArray, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
 
-    const loginUrl = `${brokerUrl}/login?redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
+  /** One poll step. Respects GitHub's minimum interval even if called too early. */
+  static async poll(): Promise<DeviceFlowPoll> {
+    const state = await loadState();
+    if (!state) return { status: 'idle' };
 
-    return new Promise((resolve) => {
-      chrome.identity.launchWebAuthFlow(
-        {
-          url: loginUrl,
-          interactive: true,
-        },
-        async (redirectResultUrl?: string) => {
-          if (chrome.runtime.lastError || !redirectResultUrl) {
-            const err = chrome.runtime.lastError?.message || 'Authorization was cancelled or failed to complete.';
-            resolve({ success: false, error: err });
-            return;
-          }
+    const now = Date.now();
+    if (now > state.expiresAt) {
+      await saveState(null);
+      return { status: 'expired', error: 'The sign-in code expired before it was approved. Start the connection again.' };
+    }
+    if (now < state.nextPollAt) {
+      return { status: 'pending', interval: state.interval };
+    }
 
-          try {
-            let urlObj: URL | null = null;
-            try {
-              urlObj = new URL(redirectResultUrl);
-            } catch {
-              // ignore parse error
-            }
+    let outcome;
+    try {
+      outcome = await pollForToken(GITHUB_CLIENT_ID, state.deviceCode, state.interval);
+    } catch {
+      // Temporary network trouble: keep waiting rather than abandoning the sign-in.
+      await saveState({ ...state, nextPollAt: Date.now() + state.interval * 1000 });
+      return { status: 'pending', interval: state.interval };
+    }
 
-            const returnedState = urlObj?.searchParams.get('state');
-            const errorParam = urlObj?.searchParams.get('error');
+    if (outcome.status === 'pending') {
+      await saveState({ ...state, interval: outcome.interval, nextPollAt: Date.now() + outcome.interval * 1000 });
+      return { status: 'pending', interval: outcome.interval };
+    }
 
-            if (errorParam) {
-              resolve({ success: false, error: errorParam });
-              return;
-            }
+    await saveState(null);
+    if (outcome.status !== 'success') {
+      return { status: outcome.status, error: outcome.error };
+    }
 
-            // CRITICAL: Strict CSRF State Validation - nonce must be present and match exactly
-            if (!returnedState || returnedState !== state) {
-              resolve({
-                success: false,
-                error: 'OAuth security verification failed: Missing or invalid state nonce. Possible CSRF interception.',
-              });
-              return;
-            }
-
-            const oneTimeCode = urlObj?.searchParams.get('code');
-            if (!oneTimeCode) {
-              resolve({
-                success: false,
-                error: 'OAuth verification failed: No authorization exchange code received from broker.',
-              });
-              return;
-            }
-
-            // Secure POST exchange for token using one-time opaque ticket
-            const tokenResponse = await fetch(`${brokerUrl}/api/token`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ code: oneTimeCode }),
-            });
-
-            if (!tokenResponse.ok) {
-              const errData = await tokenResponse.json().catch(() => ({}));
-              resolve({
-                success: false,
-                error: errData.error || 'Failed to exchange one-time OAuth code for access token.',
-              });
-              return;
-            }
-
-            const tokenJson = await tokenResponse.json();
-            const token = tokenJson?.access_token;
-
-            if (!token) {
-              resolve({ success: false, error: 'No access token received from GitHub authorization.' });
-              return;
-            }
-
-            // Immediately query GET /user with the newly obtained token to verify authenticated identity
-            const user = await GitHubAuthService.validateAndGetUser(token);
-
-            // Persist token & authenticated user profile
-            await StorageService.saveSettings({ githubToken: token });
-            await StorageService.saveGitHubUser(user);
-
-            resolve({ success: true, user });
-          } catch (err: any) {
-            resolve({
-              success: false,
-              error: `GitHub identity verification failed: ${err.message || 'Unknown error'}`,
-            });
-          }
-        }
+    try {
+      const user = await GitHubAuthService.validateAndGetUser(outcome.token);
+      // A different GitHub account invalidates the previous repository verification.
+      const previousUser = await StorageService.getGitHubUser();
+      const sameUser = !!previousUser && previousUser.login.toLowerCase() === user.login.toLowerCase();
+      const current = await StorageService.getSettings();
+      await StorageService.saveSettings(
+        sameUser
+          ? { githubToken: outcome.token }
+          : { githubToken: outcome.token, repoConfig: { ...current.repoConfig, verified: false, verifiedAt: undefined } }
       );
-    });
+      await StorageService.saveGitHubUser(user);
+      return { status: 'success', user };
+    } catch (err) {
+      return { status: 'error', error: `GitHub identity verification failed: ${(err as Error).message}` };
+    }
+  }
+
+  static async cancel(): Promise<void> {
+    await saveState(null);
   }
 }
